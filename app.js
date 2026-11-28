@@ -2,6 +2,7 @@
 let currentPin = '';
 let currentStaff = null;
 let currentUser = null;
+let managerAccess = null;
 let selectedRange = 'this-week';
 let timesheetTimer = null;
 let timesheetGrid = null;
@@ -97,8 +98,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const { data: profile } = await db.from('profiles').select('id').eq('id', session.user.id).maybeSingle();
         if (profile && path !== '/employee' && path !== '/portal') {
           currentUser = session.user;
-          await refreshPaidStatus();
-          showAdmin();
+          await openBusinessHome();
         } else if (!profile) {
           const rpc = await db.rpc('my_staff_profile');
           const staff = Array.isArray(rpc.data) ? rpc.data[0] : rpc.data;
@@ -1028,6 +1028,37 @@ function showAdmin() {
   updateShopLogo();
 }
 
+async function openBusinessHome() {
+  managerAccess = null;
+  let access = null;
+  try {
+    const res = await db.rpc('my_manager_access');
+    if (!res.error && res.data && res.data.owner_id) access = res.data;
+  } catch (err) { /* owner home if the manager check is unavailable */ }
+  let ownsStaff = false;
+  if (currentUser) {
+    const owned = await db.from('staff').select('id').eq('owner_id', currentUser.id).limit(1);
+    ownsStaff = !!(owned.data && owned.data.length);
+  }
+  if (access && !ownsStaff && typeof showManagerHome === 'function') {
+    managerAccess = access;
+    await showManagerHome();
+    return;
+  }
+  if (!ownsStaff && typeof showManagerInvites === 'function') {
+    try {
+      const pending = await db.rpc('my_pending_manager_invites');
+      const invites = !pending.error && Array.isArray(pending.data) ? pending.data : [];
+      if (invites.length) {
+        showManagerInvites(invites);
+        return;
+      }
+    } catch (err) { /* no invite screen */ }
+  }
+  await refreshPaidStatus();
+  showAdmin();
+}
+
 function renderTrialBanner() {
   const admin = document.getElementById('admin-screen');
   if (!admin) return;
@@ -1565,8 +1596,7 @@ async function login(e) {
       return;
     }
     currentUser = data.user;
-    await refreshPaidStatus();
-    showAdmin();
+    await openBusinessHome();
   } catch (err) {
     console.error('Login error:', err);
     alert('Login failed. Please check your connection and try again.');
@@ -1589,8 +1619,7 @@ async function signup() {
   if (modal) modal.style.display = 'none';
   if (data.session) {
     currentUser = data.user;
-    await refreshPaidStatus();
-    showAdmin();
+    await openBusinessHome();
     return;
   }
   alert('Account created. Check your email to confirm, then log in. Your 14-day trial starts when you first log in.');
@@ -2300,6 +2329,10 @@ async function loadSettings() {
     <img id="keypad-qr" src="keypad-qr.svg?v=1" width="180" height="180" alt="QR code for https://timerogue.app/keypad" style="width:180px; height:180px; background:#fff; display:block;">
     <div id="keypad-devices" style="margin-top:1rem; max-width:420px;"></div>
 
+    <h3 style="margin-top:2rem;">Managers</h3>
+    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">Invite someone to help with this business. They sign in with their own email. They never see pay, bank details, National Insurance, or starter-form files.</p>
+    <div id="owner-managers"></div>
+
     <h3 style="margin-top:2rem;">Clock-In Keypad Login</h3>
     <p style="color:#64748b; font-size:0.9rem;">Fallback if a tablet is not paired. Username must be unique and at least 6 characters. Staff should not use this.</p>
     <form id="keypad-login-form" style="display:flex; flex-direction:column; gap:0.5rem; max-width:320px; margin-top:0.5rem;">
@@ -2373,6 +2406,7 @@ window.saveMemberNotifications = saveMemberNotifications;
   document.getElementById('pair-keypad-btn').onclick = pairThisKeypadDevice;
   renderKeypadDevices();
   drawKeypadQr();
+  if (typeof renderOwnerManagers === 'function') renderOwnerManagers();
   document.querySelectorAll('.clock-style-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       localStorage.setItem('clock_style', btn.dataset.style);
@@ -2401,8 +2435,7 @@ async function signInWithPasskey() {
   const { data, error } = await db.auth.signInWithPasskey();
   if (error) return alert(error.message || 'Passkey sign-in failed');
   currentUser = data.user;
-  await refreshPaidStatus();
-  showAdmin();
+  await openBusinessHome();
 }
 window.signInWithPasskey = signInWithPasskey;
 

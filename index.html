@@ -267,6 +267,31 @@
       <div id="member-content" style="padding:1.5rem;"></div>
     </div>
 
+    <div id="manager-invite-screen" class="screen">
+      <header class="admin-header">
+        <div class="logo-small"><img src="time-rogue-logo-white.png" alt="Time Rogue" style="height:64px; width:180px; object-fit:contain; object-position:left center;"></div>
+        <button type="button" id="exit-manager-invite">Log out</button>
+      </header>
+      <div id="manager-invite-box" style="max-width:520px; margin:2rem auto; padding:0 1rem;"></div>
+    </div>
+
+    <div id="manager-screen" class="screen">
+      <header class="admin-header">
+        <div class="header-left">
+          <div class="logo-small"><img src="time-rogue-logo-white.png" alt="Time Rogue" style="height:64px; width:180px; object-fit:contain; object-position:left center;"></div>
+        </div>
+        <div class="header-right">
+          <button type="button" id="exit-manager">Exit</button>
+        </div>
+      </header>
+      <div class="admin-body">
+        <div class="tabs" id="manager-tabs"></div>
+        <div class="admin-main">
+          <div id="manager-panel" style="padding:0 0 2rem;"></div>
+        </div>
+      </div>
+    </div>
+
     <div id="admin-screen" class="screen">
       <header class="admin-header">
         <div class="header-left">
@@ -357,7 +382,8 @@
     })();
   </script>
   <script src="config.js?v=2"></script>
-  <script src="app.js?v=40"></script>
+  <script src="app.js?v=41"></script>
+  <script src="manager.js?v=1"></script>
 
 <script>
 (function(){
