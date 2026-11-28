@@ -2057,7 +2057,7 @@ async function loadHoliday() {
   }
   let html = `<h3>Holiday</h3>
     <p style="color:#64748b; font-size:0.9rem; max-width:720px;">Accrued and taken start from the later of this holiday year and each employee's balance-as-at date. Booked holiday counts Monday to Friday. Upcoming days are shown separately and are not taken off the remaining balance until they have passed.</p>
-    <table style="width:100%; border-collapse:collapse; margin-top:1rem;"><thead><tr style="background:#f8fafc;"><th style="text-align:left; padding:0.5rem; border-bottom:1px solid #e2e8f0;">Name</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Type</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Hours worked</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Accrued (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Taken (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Upcoming (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Remaining (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;"></th></tr></thead><tbody>`;
+    <div style="overflow-x:auto; margin-top:1rem;"><table style="width:100%; min-width:760px; border-collapse:collapse;"><thead><tr style="background:#f8fafc;"><th style="text-align:left; padding:0.5rem; border-bottom:1px solid #e2e8f0;">Name</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Type</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Hours worked</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Accrued (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Taken (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Upcoming (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Remaining (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;"></th></tr></thead><tbody>`;
   for (const s of staff || []) {
     const balance = holidayBalance(s, clocksByStaff[s.id] || [], yearStart, today);
     const over = balance.taken + balance.upcoming > balance.opening + (balance.accrued || 0);
@@ -2075,7 +2075,7 @@ async function loadHoliday() {
       <td style="padding:0.6rem; text-align:right;"><button type="button" onclick="openHolidayDetail('${s.id}')">Details</button></td>
     </tr>`;
   }
-  html += '</tbody></table><div id="holiday-detail" style="margin-top:1.5rem;"></div>';
+  html += '</tbody></table></div><div id="holiday-detail" style="margin-top:1.5rem;"></div>';
   tab.innerHTML = html;
 }
 
@@ -3220,7 +3220,7 @@ async function loadTimesheetSummary() {
   const th = 'border:1px solid #cbd5e1; padding:0.5rem; background:#4b5563; color:#ffffff; text-align:center; font-weight:650;';
   let html = `<h4>Daily Hours Summary</h4>
     <p style="color:#64748b; margin-top:0;">Click a day to correct a missed clock-in, break or clock-out. Pay is gross pay for hourly staff only. Salaried staff are shown as hours, not an hourly amount. It excludes employer National Insurance, pension and holiday pay.</p>
-    <table style="border-collapse:collapse; width:100%; background:white;"><thead><tr><th style="${th}">Team Member</th>`;
+    <div style="overflow-x:auto; margin-bottom:1rem;"><table style="border-collapse:collapse; width:100%; min-width:760px; background:white;"><thead><tr><th style="${th}">Team Member</th>`;
   model.dates.forEach(date => {
     html += `<th style="${th}">${date.label}</th>`;
   });
@@ -3249,7 +3249,7 @@ async function loadTimesheetSummary() {
   });
   html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${model.totals.soFar ? 'font-style:italic;' : ''}">${esc(model.totals.hours)}</td>`;
   html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${model.totals.soFar ? 'font-style:italic;' : ''}">${esc(model.totals.pay)}</td>`;
-  html += '<td style="border:1px solid #e2e8f0; padding:0.5rem;"></td></tr></tbody></table>';
+  html += '<td style="border:1px solid #e2e8f0; padding:0.5rem;"></td></tr></tbody></table></div>';
   summary.innerHTML = html;
   summary.querySelectorAll('.day-cell').forEach(cell => {
     cell.onclick = () => openDayEditor(cell.dataset.staff, cell.dataset.date, cell.dataset.name);
