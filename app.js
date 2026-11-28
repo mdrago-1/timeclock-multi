@@ -3065,8 +3065,7 @@ async function loadTimesheets() {
         <label>Start date<br><input type="date" id="date-from" onchange="updateRangeDisplay()"></label>
         <label style="margin-left:1rem;">End date<br><input type="date" id="date-to" onchange="updateRangeDisplay()"></label>
       </div>
-      <button type="button" onclick="exportTimesheetCsv()" style="margin-top:0.5rem;">Export CSV</button>
-      <button type="button" onclick="exportTimesheetPdf()" style="margin-top:0.5rem;">Export PDF</button>
+      <button type="button" data-export-button onclick="openExportMenu(this, 'timesheets')">Export</button>
     </div>
     <div id="timesheet-summary" style="margin-top:1.5rem;"></div>
   `;
@@ -3260,30 +3259,54 @@ function csvField(value) {
   return '"' + String(value ?? '').replace(/"/g, '""') + '"';
 }
 
-function timesheetFileName(ext) {
+function timesheetFileName(ext, kind) {
+  const who = kind === 'staff' ? 'staff' : 'owner';
   const label = (timesheetGrid?.rangeLabel || 'timesheet').replace(/[^0-9A-Za-z]+/g, '-').replace(/^-|-$/g, '');
-  return `timesheet-${label || 'export'}.${ext}`;
+  return `timesheet-${who}-${label || 'export'}.${ext}`;
 }
 
-async function exportTimesheetCsv() {
-  const model = timesheetGrid || await buildTimesheetModel();
+function timesheetExportModel(kind) {
+  if (!timesheetGrid || kind !== 'staff') return timesheetGrid;
+  const blankPay = (cell) => ({ ...cell, pay: '', payLabel: '' });
+  return {
+    ...timesheetGrid,
+    omitPay: true,
+    title: 'Time Rogue timesheet (staff)',
+    note: '',
+    people: timesheetGrid.people.map(person => ({
+      ...person,
+      totalPay: '',
+      days: Object.fromEntries(Object.entries(person.days).map(([key, cell]) => [key, blankPay(cell)]))
+    })),
+    totals: {
+      ...timesheetGrid.totals,
+      pay: '',
+      days: Object.fromEntries(Object.entries(timesheetGrid.totals.days).map(([key, cell]) => [key, blankPay(cell)]))
+    }
+  };
+}
+
+async function exportTimesheetCsv(kind) {
+  if (!timesheetGrid) await buildTimesheetModel().then(model => { timesheetGrid = model; });
+  const model = timesheetExportModel(kind);
   if (!model) return alert('Open Timesheets while signed in as the business first.');
   if (!model.people.length) return alert('No employees to export.');
-  const header = ['Employee', ...model.dates.map(date => date.label), 'Total hours', 'Pay'];
+  const staffCopy = kind === 'staff';
+  const header = ['Employee', ...model.dates.map(date => date.label), 'Total hours'];
+  if (!staffCopy) header.push('Pay');
   const lines = [header.map(csvField).join(',')];
   model.people.forEach(person => {
-    const row = [person.name, ...model.dates.map(date => timesheetCellPlain(person.days[date.key])), person.totalHours, person.totalPay];
+    const row = [person.name, ...model.dates.map(date => timesheetCellPlain(person.days[date.key])), person.totalHours];
+    if (!staffCopy) row.push(person.totalPay);
     lines.push(row.map(csvField).join(','));
   });
-  const total = ['Total', ...model.dates.map(date => {
-    const cell = model.totals.days[date.key];
-    return [cell.hours, cell.pay].filter(Boolean).join('\n');
-  }), model.totals.hours, model.totals.pay];
+  const total = ['Total', ...model.dates.map(date => timesheetCellPlain(model.totals.days[date.key])), model.totals.hours];
+  if (!staffCopy) total.push(model.totals.pay);
   lines.push(total.map(csvField).join(','));
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = timesheetFileName('csv');
+  a.download = timesheetFileName('csv', kind);
   a.click();
 }
 window.exportTimesheetCsv = exportTimesheetCsv;
@@ -3342,7 +3365,10 @@ function buildTimesheetPdf(model) {
     });
     if (sheet.showTotals) {
       const total = [{ text: model.totalLabel || 'Total', bold: true }, ...sheet.dates.map(date => ({ split: dayCellParts(model.totals.days[date.key]) }))];
-      if (sheet.lastDays) total.push({ text: model.totals.hours }, { text: model.totals.pay });
+      if (sheet.lastDays) {
+        total.push({ text: model.totals.hours });
+        if (!model.omitPay) total.push({ text: model.totals.pay });
+      }
       body.push(total);
     }
     const nameW = 130;
@@ -3430,18 +3456,152 @@ function buildTimesheetPdf(model) {
   return pdf;
 }
 
-async function exportTimesheetPdf() {
-  const model = timesheetGrid || await buildTimesheetModel();
+async function exportTimesheetPdf(kind) {
+  if (!timesheetGrid) timesheetGrid = await buildTimesheetModel();
+  const model = timesheetExportModel(kind);
   if (!model) return alert('Open Timesheets while signed in as the business first.');
   if (!model.people.length) return alert('No employees to export.');
   const pdf = buildTimesheetPdf(model);
   const blob = new Blob([pdf], { type: 'application/pdf' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = timesheetFileName('pdf');
+  a.download = timesheetFileName('pdf', kind);
   a.click();
 }
 window.exportTimesheetPdf = exportTimesheetPdf;
+
+function closeExportMenu() {
+  const menu = document.getElementById('export-menu');
+  if (menu) menu.remove();
+}
+
+function openExportMenu(button, which) {
+  const open = document.getElementById('export-menu');
+  if (open && open.dataset.which === which) {
+    closeExportMenu();
+    return;
+  }
+  closeExportMenu();
+  const rows = which === 'schedule'
+    ? [
+        ['PDF for staff', 'Shifts and hours only', 'pdf', 'staff'],
+        ['CSV for staff', 'Shifts and hours only', 'csv', 'staff'],
+        ['PDF for you', 'Includes pay rates and wages', 'pdf', 'owner'],
+        ['CSV for you', 'Includes pay rates and wages', 'csv', 'owner']
+      ]
+    : [
+        ['PDF for staff', 'Hours only, no pay', 'pdf', 'staff'],
+        ['CSV for staff', 'Hours only, no pay', 'csv', 'staff'],
+        ['PDF for you', 'Includes pay', 'pdf', 'owner'],
+        ['CSV for you', 'Includes pay', 'csv', 'owner']
+      ];
+  const menu = document.createElement('div');
+  menu.id = 'export-menu';
+  menu.dataset.which = which;
+  menu.style.cssText = 'position:fixed; z-index:150; background:#fff; color:#0f172a; border:1px solid #e5e1de; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,0.12); min-width:240px; padding:0.35rem 0;';
+  rows.forEach(([title, detail, format, kind]) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.style.cssText = 'display:block; width:100%; text-align:left; background:transparent; border:none; border-radius:0; padding:0.55rem 0.9rem;';
+    const strong = document.createElement('span');
+    strong.textContent = title;
+    strong.style.cssText = 'display:block; font-weight:600;';
+    const sub = document.createElement('span');
+    sub.textContent = detail;
+    sub.style.cssText = 'display:block; font-size:0.8rem; color:#64748b; font-weight:400;';
+    item.append(strong, sub);
+    item.onclick = () => {
+      closeExportMenu();
+      runExport(which, format, kind);
+    };
+    menu.appendChild(item);
+  });
+  document.body.appendChild(menu);
+  const rect = button.getBoundingClientRect();
+  let left = Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8);
+  if (left < 8) left = 8;
+  let top = rect.bottom + 6;
+  if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, rect.top - menu.offsetHeight - 6);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+window.openExportMenu = openExportMenu;
+
+function confirmPayExport() {
+  try {
+    if (localStorage.getItem('timerogue_skip_pay_export_warning') === '1') return Promise.resolve(true);
+  } catch (e) {}
+  return new Promise(resolve => {
+    let modal = document.getElementById('pay-export-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'pay-export-modal';
+      modal.style.cssText = 'position:fixed; inset:0; background:rgba(15,23,42,0.55); z-index:400; display:flex; align-items:center; justify-content:center; padding:1rem; font-family:Inter,system-ui,sans-serif;';
+      modal.innerHTML = `
+        <div style="background:#fff; color:#0f172a; border-radius:12px; padding:1.4rem; max-width:420px; width:100%; box-shadow:0 12px 40px rgba(0,0,0,0.18);">
+          <div style="display:inline-block; background:#fef2f2; color:#b91c1c; border-radius:999px; padding:0.15rem 0.55rem; font-size:0.8rem; font-weight:700;">Pay included</div>
+          <h3 style="margin:0.7rem 0 0.4rem;">Download the copy with wages?</h3>
+          <p style="margin:0 0 0.9rem; color:#475569; line-height:1.45;">This file includes hourly rates and gross wages. It is for you only. Use the staff export before sending it to the team.</p>
+          <label style="display:flex; gap:0.5rem; align-items:center; font-size:0.9rem; margin-bottom:1rem;"><input type="checkbox" id="pay-export-skip"> Don't show this warning again on this device</label>
+          <div style="display:flex; gap:0.5rem; justify-content:flex-end;">
+            <button type="button" data-pay-cancel style="background:#fff; color:#0f172a; border:1px solid #e2e8f0; border-radius:8px; padding:0.65rem 1rem;">Cancel</button>
+            <button type="button" data-pay-ok style="background:#0f172a; color:#fff; border:none; border-radius:8px; padding:0.65rem 1rem;">Download</button>
+          </div>
+        </div>`;
+      document.body.appendChild(modal);
+    }
+    const box = document.getElementById('pay-export-skip');
+    box.checked = false;
+    modal.style.display = 'flex';
+    const finish = (ok) => {
+      if (ok && box.checked) {
+        try { localStorage.setItem('timerogue_skip_pay_export_warning', '1'); } catch (e) {}
+      }
+      modal.style.display = 'none';
+      resolve(ok);
+    };
+    modal.querySelector('[data-pay-cancel]').onclick = () => finish(false);
+    modal.querySelector('[data-pay-ok]').onclick = () => finish(true);
+  });
+}
+
+async function runExport(which, format, kind) {
+  if (kind !== 'staff') {
+    const ok = await confirmPayExport();
+    if (!ok) return;
+  }
+  if (which === 'schedule') {
+    if (format === 'csv') exportScheduleCsv(kind);
+    else exportSchedulePdf(kind);
+    return;
+  }
+  if (format === 'csv') exportTimesheetCsv(kind);
+  else exportTimesheetPdf(kind);
+}
+
+function showLegal(which) {
+  const terms = document.getElementById('terms');
+  const refunds = document.getElementById('refunds');
+  if (!terms || !refunds) return;
+  terms.style.display = which === 'terms' ? 'block' : 'none';
+  refunds.style.display = which === 'refunds' ? 'block' : 'none';
+  const el = which === 'terms' ? terms : refunds;
+  const admin = document.getElementById('admin-screen');
+  if (window.matchMedia('(max-width: 640px)').matches && admin) {
+    if (el.parentElement !== admin) admin.appendChild(el);
+    admin.scrollTo(0, admin.scrollHeight);
+    return;
+  }
+  window.scrollTo(0, document.body.scrollHeight);
+}
+window.showLegal = showLegal;
+
+document.addEventListener('mousedown', (event) => {
+  const menu = document.getElementById('export-menu');
+  if (!menu || menu.contains(event.target)) return;
+  if (event.target.closest && event.target.closest('[data-export-button]')) return;
+  closeExportMenu();
+});
 
 function esc(value) {
   const amp = '&' + 'amp;';
@@ -3766,14 +3926,7 @@ async function loadSchedule() {
       <button onclick="changeWeek(1)" style="font-size:1.2rem;">→</button>
     </div>
     <div style="margin-bottom:1rem;">${publishBtn}
-      <div style="margin-top:0.5rem;">
-        <button type="button" onclick="exportScheduleCsv('owner')">Export CSV (owner, includes pay)</button>
-        <button type="button" onclick="exportSchedulePdf('owner')">Export PDF (owner, includes pay)</button>
-      </div>
-      <div style="margin-top:0.5rem;">
-        <button type="button" onclick="exportScheduleCsv('staff')">Export CSV (staff, shifts only)</button>
-        <button type="button" onclick="exportSchedulePdf('staff')">Export PDF (staff, shifts only)</button>
-      </div>
+      <button type="button" data-export-button onclick="openExportMenu(this, 'schedule')" style="margin-left:0.5rem;">Export</button>
     </div>
     <h4 style="margin:0.5rem 0 1rem;">Rota</h4>
     <div style="overflow-x:auto; margin-bottom:1rem;">
