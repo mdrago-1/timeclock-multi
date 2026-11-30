@@ -13,6 +13,15 @@ const MANAGER_PERMS = [
   ['keypad', 'Keypad']
 ];
 
+const MANAGER_TAB_ICONS = {
+  employees: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.2 19.2c1.3-3.1 3.6-4.6 6.8-4.6s5.5 1.5 6.8 4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  schedule: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5.5" width="16" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 10h16M8 3.5v4M16 3.5v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  timesheets: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v4.5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  holiday: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4 18 18M18 6l-1.6 1.6M7.6 16.4 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  documents: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7l5 5V20a1.5 1.5 0 0 1-1.5 1.5h-10.5A1.5 1.5 0 0 1 5.5 20V5A1.5 1.5 0 0 1 7 3.5z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14 3.8V9h5.2M8.5 13h7M8.5 16.5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  keypad: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="7" r="1.3" fill="currentColor"/><circle cx="12" cy="7" r="1.3" fill="currentColor"/><circle cx="16" cy="7" r="1.3" fill="currentColor"/><circle cx="8" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="16" cy="12" r="1.3" fill="currentColor"/><circle cx="8" cy="17" r="1.3" fill="currentColor"/><circle cx="12" cy="17" r="1.3" fill="currentColor"/><circle cx="16" cy="17" r="1.3" fill="currentColor"/></svg>'
+};
+
 function managerPerm(key) {
   return !!(managerAccess && managerAccess.permissions && managerAccess.permissions[key]);
 }
@@ -54,10 +63,35 @@ function showManagerInvites(invites) {
     btn.onclick = () => acceptManagerInvite(btn.getAttribute('data-accept-invite'));
   });
   const own = document.getElementById('manager-invite-own');
-  if (own) own.onclick = async () => {
-    await refreshPaidStatus();
-    showAdmin();
-  };
+  if (own) own.onclick = () => askCreateOwnBusiness();
+}
+
+async function askCreateOwnBusiness() {
+  const yes = await appConfirm('Create a new business with this email?', 'Yes');
+  if (!yes) {
+    if (managerAccess && managerAccess.owner_id) {
+      await showManagerHome();
+      return;
+    }
+    const rpc = await db.rpc('my_staff_profile');
+    const staff = Array.isArray(rpc.data) ? rpc.data[0] : rpc.data;
+    if (staff && staff.id) {
+      showMemberPortal(staff);
+      return;
+    }
+    try {
+      const pending = await db.rpc('my_pending_manager_invites');
+      const invites = !pending.error && Array.isArray(pending.data) ? pending.data : [];
+      if (invites.length) {
+        showManagerInvites(invites);
+        return;
+      }
+    } catch (err) { /* stay on the login screen */ }
+    showAuth();
+    return;
+  }
+  await refreshPaidStatus();
+  showAdmin();
 }
 
 async function acceptManagerInvite(id) {
@@ -75,7 +109,10 @@ async function showManagerHome() {
   if (!managerTab || !allowed.some(([key]) => key === managerTab)) managerTab = allowed.length ? allowed[0][0] : '';
   if (tabs) {
     tabs.innerHTML = allowed.map(([key, label]) => `
-      <button type="button" class="tab${key === managerTab ? ' active' : ''}" data-manager-tab="${key}">${esc(label)}</button>
+      <button type="button" class="tab${key === managerTab ? ' active' : ''}" data-manager-tab="${key}" aria-label="${esc(label)}">
+        ${MANAGER_TAB_ICONS[key] || ''}
+        <span class="nav-label">${esc(label)}</span>
+      </button>
     `).join('');
     tabs.querySelectorAll('[data-manager-tab]').forEach((btn) => {
       btn.onclick = () => {
@@ -267,6 +304,7 @@ async function renderManagerSchedule() {
         <thead><tr>
           <th style="border:1px solid #e2e8f0; padding:0.4rem; text-align:left;">Name</th>
           ${days.map((date) => `<th style="border:1px solid #e2e8f0; padding:0.4rem;">${esc(parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }))}</th>`).join('')}
+          <th style="border:1px solid #e2e8f0; padding:0.4rem;">Send</th>
         </tr></thead>
         <tbody>
           ${managerStaff.map((s) => `<tr>
@@ -276,9 +314,14 @@ async function renderManagerSchedule() {
               const shown = mine.map((shift) => `${esc(shift.start_time || '')}–${esc(shift.end_time || '')} <button type="button" data-drop-shift="${esc(shift.id)}" style="background:transparent; color:#b91c1c; border:none; padding:0;">Remove</button>`).join('<br>') || '<span style="color:#94a3b8;">—</span>';
               return `<td style="border:1px solid #e2e8f0; padding:0.35rem; text-align:center; font-size:0.85rem;">${shown}<br><button type="button" data-add-shift="${esc(s.name)}" data-shift-date="${esc(date)}" style="margin-top:0.25rem; background:white; color:#0f172a; border:1px solid #e2e8f0;">Add</button></td>`;
             }).join('')}
+            <td style="border:1px solid #e2e8f0; padding:0.35rem; text-align:center;"><button type="button" data-send-shifts="${esc(s.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Send</button></td>
           </tr>`).join('')}
         </tbody>
       </table>
+    </div>
+    <div style="margin:0.75rem 0 0;">
+      <button type="button" id="mgr-send-all" style="background:#0f172a; color:white;">Send to team</button>
+      <span style="color:#64748b; font-size:0.85rem; margin-left:0.5rem;">Hours only. No wages.</span>
     </div>
     <form id="manager-shift-form" style="display:none; gap:0.5rem; align-items:end; margin-top:1rem; flex-wrap:wrap;">
       <input type="hidden" id="mgr-shift-name">
@@ -303,6 +346,10 @@ async function renderManagerSchedule() {
   body.querySelectorAll('[data-drop-shift]').forEach((btn) => {
     btn.onclick = () => removeManagerShift(btn.getAttribute('data-drop-shift'));
   });
+  body.querySelectorAll('[data-send-shifts]').forEach((btn) => {
+    btn.onclick = () => sendManagerShifts(btn.getAttribute('data-send-shifts'), btn);
+  });
+  document.getElementById('mgr-send-all').onclick = sendManagerShiftsToTeam;
   document.getElementById('manager-shift-form').onsubmit = saveManagerShift;
 }
 
@@ -329,6 +376,93 @@ async function removeManagerShift(id) {
   await renderManagerSchedule();
 }
 
+async function managerPublishWeek() {
+  const week = getWeekRange(managerWeekOffset);
+  const { error } = await db.from('published_weeks').upsert({
+    owner_id: managerOwnerId(),
+    week_start: toDateString(week.start),
+    published_at: new Date().toISOString()
+  }, { onConflict: 'owner_id,week_start' });
+  return error;
+}
+
+async function sendManagerShifts(staffId, button) {
+  const person = managerStaff.find((row) => String(row.id) === String(staffId));
+  if (!person?.email) return alert('That employee has no email');
+  const week = getWeekRange(managerWeekOffset);
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Sending…';
+  }
+  try {
+    await sendEmail({
+      action: 'shifts',
+      staff_id: staffId,
+      start_date: toDateString(week.start),
+      end_date: toDateString(week.end)
+    });
+    const published = await managerPublishWeek();
+    if (published) return alert('Shifts sent, but the portal was not updated: ' + published.message);
+    alert('Shifts sent. Wages are not included.');
+  } catch (err) {
+    alert('Failed to send: ' + (err.message || err));
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'Send';
+    }
+  }
+}
+
+async function sendManagerShiftsToTeam() {
+  const week = getWeekRange(managerWeekOffset);
+  const startDate = toDateString(week.start);
+  const endDate = toDateString(week.end);
+  let sent = 0;
+  for (const person of managerStaff) {
+    if (!person.email) continue;
+    try {
+      await sendEmail({ action: 'shifts', staff_id: person.id, start_date: startDate, end_date: endDate });
+      sent += 1;
+    } catch (err) { /* keep going */ }
+  }
+  const published = await managerPublishWeek();
+  if (published) return alert(`Sent to ${sent} people, but the portal was not updated: ` + published.message);
+  alert(`Sent to ${sent} people. Wages are not included.`);
+}
+
+function clockTimeLabel(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function describePairedShift(shift, now) {
+  const events = shift.events || [];
+  const inn = events.find((entry) => entry.type === 'in');
+  const out = [...events].reverse().find((entry) => entry.type === 'out');
+  const breaks = [];
+  let openBreak = null;
+  events.forEach((entry) => {
+    if (entry.type === 'break_start') openBreak = entry;
+    else if (entry.type === 'break_end' && openBreak) {
+      breaks.push(clockTimeLabel(openBreak.timestamp) + '–' + clockTimeLabel(entry.timestamp));
+      openBreak = null;
+    }
+  });
+  if (openBreak) breaks.push(clockTimeLabel(openBreak.timestamp) + '–');
+  const figures = workedHours(events, now);
+  const date = inn ? toDateString(new Date(inn.timestamp)) : '';
+  return {
+    date,
+    dateLabel: date ? parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }) : '',
+    inn: inn ? clockTimeLabel(inn.timestamp) : '',
+    out: out ? clockTimeLabel(out.timestamp) : 'Not out',
+    breaks: breaks.length ? breaks.join(', ') : '—',
+    hours: figures.open && !out ? formatHours(figures.hours) + ' so far' : formatHours(shownHours(figures.hours))
+  };
+}
+
 async function renderManagerTimesheets() {
   const body = document.getElementById('manager-body');
   const error = await loadManagerStaff();
@@ -338,82 +472,176 @@ async function renderManagerTimesheets() {
     return;
   }
   const week = getWeekRange(managerWeekOffset);
-  const start = new Date(week.start);
-  const end = new Date(week.end);
+  const fetchStart = new Date(week.start.getTime() - 36 * 60 * 60 * 1000);
+  const fetchEnd = new Date(week.end.getTime() + 36 * 60 * 60 * 1000);
   const ownerId = managerOwnerId();
-  const { data: clocks, error: clockError } = await db.from('clocks').select('id, staff_id, type, timestamp').eq('owner_id', ownerId).gte('timestamp', start.toISOString()).lte('timestamp', end.toISOString()).order('timestamp');
+  const { data: clocks, error: clockError } = await db.from('clocks').select('id, staff_id, type, timestamp').eq('owner_id', ownerId).gte('timestamp', fetchStart.toISOString()).lte('timestamp', fetchEnd.toISOString()).order('timestamp');
   if (clockError) {
     body.innerHTML = `<p style="color:#dc2626;">${esc(clockError.message)}</p>`;
     return;
   }
+  window._managerTimesheet = { staff: managerStaff, clocks: clocks || [], week };
   const title = `${formatDate(week.start)} – ${formatDate(week.end)}`;
-  const byStaff = {};
-  (clocks || []).forEach((clock) => {
-    if (!byStaff[clock.staff_id]) byStaff[clock.staff_id] = [];
-    byStaff[clock.staff_id].push(clock);
-  });
+  const now = new Date();
+  const weekStartKey = toDateString(week.start);
+  const weekEndKey = toDateString(week.end);
   body.innerHTML = `
     <div style="display:flex; align-items:center; gap:1rem; margin-bottom:1rem;">
       <button type="button" id="mgr-time-prev">←</button>
       <h3 style="margin:0; flex:1; text-align:center;">${esc(title)}</h3>
       <button type="button" id="mgr-time-next">→</button>
     </div>
-    <p style="color:#64748b; font-size:0.9rem;">Hours only. You cannot change your own clock times.</p>
+    <div style="margin-bottom:0.75rem;">
+      <button type="button" id="mgr-hours-csv" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Export CSV</button>
+      <button type="button" id="mgr-hours-pdf" style="background:white; color:#0f172a; border:1px solid #e2e8f0; margin-left:0.4rem;">Export PDF</button>
+      <span style="color:#64748b; font-size:0.85rem; margin-left:0.5rem;">Hours only. No pay.</span>
+    </div>
+    <p style="color:#64748b; font-size:0.9rem;">Paired shifts. You cannot change your own clock times.</p>
     ${managerStaff.map((s) => {
-      const rows = byStaff[s.id] || [];
-      const self = managerSelf(s.id);
-      const lines = rows.map((clock) => {
-        const local = clock.timestamp ? clock.timestamp.slice(0, 16) : '';
-        const edit = self ? '' : `<input data-clock-time="${esc(clock.id)}" type="datetime-local" value="${esc(local)}" style="margin-left:0.5rem;"> <button type="button" data-save-clock="${esc(clock.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Save</button>`;
-        return `<div style="padding:0.25rem 0;">${esc(clock.type)} · ${esc(formatStamp(clock.timestamp))}${edit}</div>`;
-      }).join('') || '<div style="color:#94a3b8;">No clocks</div>';
-      return `<div style="border-bottom:1px solid #e2e8f0; padding:0.75rem 0;"><strong>${esc(s.name)}</strong>${self ? ' <span style="color:#64748b;">(you)</span>' : ''}${lines}</div>`;
+      const rows = (clocks || []).filter((clock) => clock.staff_id === s.id);
+      const paired = shiftsFromClocks(rows)
+        .map((shift) => describePairedShift(shift, now))
+        .filter((shift) => shift.date && shift.date >= weekStartKey && shift.date <= weekEndKey);
+      const lines = paired.map((shift) => `
+        <tr>
+          <td style="border:1px solid #e2e8f0; padding:0.4rem;">${esc(shift.dateLabel)}</td>
+          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.inn)}</td>
+          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.out)}</td>
+          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.breaks)}</td>
+          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.hours)}</td>
+        </tr>`).join('') || '<tr><td colspan="5" style="border:1px solid #e2e8f0; padding:0.4rem; color:#94a3b8;">No shifts</td></tr>';
+      return `<div style="margin:0 0 1.25rem;"><strong>${esc(s.name)}</strong>${managerSelf(s.id) ? ' <span style="color:#64748b;">(you)</span>' : ''}
+        <table style="border-collapse:collapse; width:100%; background:white; margin-top:0.35rem;">
+          <thead><tr style="background:#f8fafc;"><th style="border:1px solid #e2e8f0; padding:0.4rem; text-align:left;">Date</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">In</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Out</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Breaks</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Hours</th></tr></thead>
+          <tbody>${lines}</tbody>
+        </table>
+      </div>`;
     }).join('')}
   `;
   document.getElementById('mgr-time-prev').onclick = () => { managerWeekOffset -= 1; renderManagerTimesheets(); };
   document.getElementById('mgr-time-next').onclick = () => { managerWeekOffset += 1; renderManagerTimesheets(); };
-  body.querySelectorAll('[data-save-clock]').forEach((btn) => {
-    btn.onclick = () => saveManagerClock(btn.getAttribute('data-save-clock'));
-  });
+  document.getElementById('mgr-hours-csv').onclick = exportManagerHoursCsv;
+  document.getElementById('mgr-hours-pdf').onclick = exportManagerHoursPdf;
 }
 
-async function saveManagerClock(id) {
-  const input = document.querySelector(`[data-clock-time="${id}"]`);
-  if (!input || !input.value) return alert('Choose a time');
-  const { error } = await db.from('clocks').update({ timestamp: new Date(input.value).toISOString() }).eq('id', id).eq('owner_id', managerOwnerId());
-  if (error) return alert(error.message || 'Could not change that clock time');
-  await renderManagerTimesheets();
+function managerHoursModel() {
+  const stored = window._managerTimesheet;
+  if (!stored) return null;
+  const week = stored.week;
+  const now = new Date();
+  const dates = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(week.start);
+    d.setDate(week.start.getDate() + i);
+    dates.push({
+      key: toDateString(d),
+      label: d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
+    });
+  }
+  const byStaff = {};
+  (stored.clocks || []).forEach((clock) => {
+    if (!byStaff[clock.staff_id]) byStaff[clock.staff_id] = [];
+    byStaff[clock.staff_id].push(clock);
+  });
+  const dayHours = {};
+  dates.forEach((date) => { dayHours[date.key] = 0; });
+  const people = (stored.staff || []).map((person) => {
+    const days = {};
+    let rowHours = 0;
+    dates.forEach((date) => {
+      const figures = dayFigures(byStaff[person.id] || [], date.key, now);
+      const shown = figures.notOut ? 0 : shownHours(figures.hours);
+      if (shown > 0) {
+        rowHours += shown;
+        dayHours[date.key] += shown;
+      }
+      days[date.key] = {
+        notOut: figures.notOut,
+        hoursLabel: figures.notOut ? 'Not out' : (shown > 0 ? formatHours(shown) : ''),
+        payLabel: ''
+      };
+    });
+    return {
+      name: person.name,
+      days,
+      totalHours: rowHours > 0 ? formatHours(rowHours) : '',
+      totalPay: ''
+    };
+  });
+  const weekHours = Object.values(dayHours).reduce((sum, hours) => sum + hours, 0);
+  return {
+    title: 'Time Rogue timesheet (staff)',
+    note: '',
+    omitPay: true,
+    hoursHeader: 'Total hours',
+    rangeLabel: `${formatDate(week.start)} – ${formatDate(week.end)}`,
+    dates,
+    people,
+    totals: {
+      days: Object.fromEntries(dates.map((date) => [date.key, {
+        hours: dayHours[date.key] > 0 ? formatHours(dayHours[date.key]) : '',
+        pay: ''
+      }])),
+      hours: weekHours > 0 ? formatHours(weekHours) : '',
+      pay: ''
+    }
+  };
+}
+
+function exportManagerHoursCsv() {
+  const model = managerHoursModel();
+  if (!model) return alert('Open Timesheets first.');
+  const header = ['Employee', ...model.dates.map((date) => date.label), 'Total hours'];
+  const lines = [header.map(csvField).join(',')];
+  model.people.forEach((person) => {
+    const row = [person.name, ...model.dates.map((date) => timesheetCellPlain(person.days[date.key])), person.totalHours];
+    lines.push(row.map(csvField).join(','));
+  });
+  const total = ['Total', ...model.dates.map((date) => timesheetCellPlain(model.totals.days[date.key])), model.totals.hours];
+  lines.push(total.map(csvField).join(','));
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'timesheet-staff-hours.csv';
+  a.click();
+}
+
+function exportManagerHoursPdf() {
+  const model = managerHoursModel();
+  if (!model) return alert('Open Timesheets first.');
+  const pdf = buildTimesheetPdf(model);
+  const blob = new Blob([pdf], { type: 'application/pdf' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'timesheet-staff-hours.pdf';
+  a.click();
 }
 
 async function renderManagerHoliday() {
   const body = document.getElementById('manager-body');
-  const error = await loadManagerStaff();
   if (!body) return;
-  if (error) {
-    body.innerHTML = `<p style="color:#dc2626;">${esc(error.message)}</p>`;
+  const inputs = await db.rpc('manager_holiday_inputs');
+  if (inputs.error) {
+    const missing = /manager_holiday_inputs|schema cache|does not exist|function/i.test(inputs.error.message || '');
+    body.innerHTML = missing
+      ? '<p style="color:#b45309;">Holiday figures need the database update before they can match the owner screen. It has not been run yet.</p>'
+      : `<p style="color:#dc2626;">${esc(inputs.error.message)}</p>`;
     return;
   }
-  const yearStart = managerBusiness.holiday_year_start || '01-01';
+  const rows = Array.isArray(inputs.data) ? inputs.data : [];
+  managerStaff = rows.filter((row) => !row.archived);
+  const yearStart = (managerBusiness && managerBusiness.holiday_year_start) || '01-01';
   const today = new Date();
-  const year = holidayYearWindow(yearStart, today);
-  const ids = managerStaff.map((s) => s.id);
-  const clocksByStaff = {};
-  if (ids.length && managerPerm('timesheets')) {
-    const fetchFrom = new Date(year.start.getTime() - 48 * 3600000).toISOString();
-    const clocks = await db.from('clocks').select('staff_id, timestamp, type').in('staff_id', ids).gte('timestamp', fetchFrom).order('timestamp');
-    (clocks.data || []).forEach((clock) => {
-      if (!clocksByStaff[clock.staff_id]) clocksByStaff[clock.staff_id] = [];
-      clocksByStaff[clock.staff_id].push(clock);
-    });
-  }
   body.innerHTML = `
     <h3>Holiday</h3>
-    <p style="color:#64748b; font-size:0.9rem;">Booked holiday counts Monday to Friday. You cannot change your own holiday.</p>
+    <p style="color:#64748b; font-size:0.9rem;">Same hours, accrued, Taken, Upcoming and Remaining as the owner screen. You cannot change your own holiday.</p>
     <div style="overflow-x:auto;">
-      <table style="width:100%; border-collapse:collapse; background:white;">
+      <table style="width:100%; border-collapse:collapse; background:white; min-width:760px;">
         <thead><tr style="background:#f8fafc;">
           <th style="text-align:left; padding:0.5rem;">Name</th>
           <th style="padding:0.5rem;">Type</th>
+          <th style="padding:0.5rem;">Hours worked</th>
+          <th style="padding:0.5rem;">Accrued (days)</th>
           <th style="padding:0.5rem;">Taken</th>
           <th style="padding:0.5rem;">Upcoming</th>
           <th style="padding:0.5rem;">Remaining</th>
@@ -421,16 +649,22 @@ async function renderManagerHoliday() {
         </tr></thead>
         <tbody>
           ${managerStaff.map((s) => {
-            const balance = holidayBalance(s, clocksByStaff[s.id] || [], yearStart, today);
+            const balance = holidayBalance(managerHolidayStaff(s), s.clocks || [], yearStart, today);
+            const over = balance.taken + balance.upcoming > balance.opening + (balance.accrued || 0);
+            const accruedCell = balance.accrued == null
+              ? 'Not set'
+              : `${formatHolidayDays(balance.accrued)}${balance.entitlement != null ? `<div style="font-size:0.75rem; color:#64748b;">entitlement ${formatHolidayDays(balance.entitlement)} days</div>` : ''}`;
             return `<tr>
               <td style="padding:0.5rem;">${esc(s.name)}</td>
               <td style="padding:0.5rem; text-align:center;">${esc(balance.typeLabel)}</td>
+              <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.hours)}</td>
+              <td style="padding:0.5rem; text-align:center;">${accruedCell}</td>
               <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.taken)}</td>
-              <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.upcoming)}</td>
+              <td style="padding:0.5rem; text-align:center; ${over ? 'color:#dc2626; font-weight:600;' : ''}">${formatHolidayDays(balance.upcoming)}</td>
               <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.remaining)}</td>
               <td style="padding:0.5rem; text-align:right;">${managerSelf(s.id) ? '' : `<button type="button" data-hol="${esc(s.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Details</button>`}</td>
             </tr>`;
-          }).join('')}
+          }).join('') || '<tr><td colspan="8" style="padding:0.5rem; color:#64748b;">No employees.</td></tr>'}
         </tbody>
       </table>
     </div>
@@ -439,6 +673,15 @@ async function renderManagerHoliday() {
   body.querySelectorAll('[data-hol]').forEach((btn) => {
     btn.onclick = () => openManagerHoliday(btn.getAttribute('data-hol'));
   });
+}
+
+function managerHolidayStaff(row) {
+  const start = row.agreed_start_date ? String(row.agreed_start_date).slice(0, 10) : '';
+  return {
+    ...row,
+    holiday_booked: Array.isArray(row.holiday_booked) ? row.holiday_booked : (row.holiday_booked || []),
+    starter_form_data: start ? { agreed_start_date: start } : null
+  };
 }
 
 function openManagerHoliday(id) {
@@ -522,6 +765,7 @@ async function renderManagerDocuments() {
   const statutory = await db.from('statutory_docs').select('doc_type, file_path, uploaded_at').eq('owner_id', ownerId);
   const names = {};
   managerStaff.forEach((s) => { names[s.id] = s.name; });
+  const visibleDocs = (docs.data || []).filter(managerDocAllowed);
   const wop = (statutory.data || []).find((d) => d.doc_type === 'written_statement');
   const handbook = (statutory.data || []).find((d) => d.doc_type === 'handbook');
   body.innerHTML = `
@@ -531,12 +775,14 @@ async function renderManagerDocuments() {
       <div style="flex:1; min-width:220px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
         <strong>Written statement</strong>
         <p style="font-size:0.85rem; color:#64748b;">${wop ? 'Uploaded' : 'Not yet uploaded'}</p>
+        <p id="mgr-wop-link" style="font-size:0.85rem;"></p>
         <input id="mgr-wop" type="file" accept=".pdf">
         <button type="button" id="mgr-wop-btn">Upload</button>
       </div>
       <div style="flex:1; min-width:220px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
         <strong>Handbook</strong>
         <p style="font-size:0.85rem; color:#64748b;">${handbook ? 'Uploaded' : 'Not yet uploaded'}</p>
+        <p id="mgr-handbook-link" style="font-size:0.85rem;"></p>
         <input id="mgr-handbook" type="file" accept=".pdf">
         <button type="button" id="mgr-handbook-btn">Upload</button>
       </div>
@@ -556,8 +802,21 @@ async function renderManagerDocuments() {
       <input id="mgr-doc-file" type="file" required>
       <button type="submit">Upload</button>
     </form>
-    ${(docs.data || []).map((doc) => `<div style="padding:0.45rem 0; border-bottom:1px solid #f1f5f9;">${esc(names[doc.staff_id] || 'Employee')} · ${esc(doc.type)} · ${doc.file_url ? `<a href="${esc(doc.file_url)}" target="_blank" rel="noopener">${esc(doc.file_name || 'File')}</a>` : esc(doc.file_name || 'File')}</div>`).join('') || '<p style="color:#94a3b8;">No documents you can see.</p>'}
+    <div id="manager-doc-list">
+      ${visibleDocs.map((doc) => `<div style="padding:0.45rem 0; border-bottom:1px solid #f1f5f9;">${esc(names[doc.staff_id] || 'Employee')} · ${esc(doc.type)} · <a href="#" data-doc-path="${esc(doc.file_url || '')}">${esc(doc.file_name || 'Open')}</a></div>`).join('') || '<p style="color:#94a3b8;">No documents you can see.</p>'}
+    </div>
   `;
+  if (wop?.file_path) fillSignedLink('mgr-wop-link', wop.file_path, 'Download written statement');
+  if (handbook?.file_path) fillSignedLink('mgr-handbook-link', handbook.file_path, 'Download handbook');
+  body.querySelectorAll('[data-doc-path]').forEach((link) => {
+    const path = link.getAttribute('data-doc-path');
+    link.onclick = async (event) => {
+      event.preventDefault();
+      const url = await signedDocumentUrl(path);
+      if (!url) return alert('Could not open this file');
+      window.open(url, '_blank', 'noopener');
+    };
+  });
   document.getElementById('mgr-wop-btn').onclick = () => uploadManagerStatutory('written_statement', 'mgr-wop');
   document.getElementById('mgr-handbook-btn').onclick = () => uploadManagerStatutory('handbook', 'mgr-handbook');
   document.getElementById('manager-doc-form').onsubmit = uploadManagerDocument;
@@ -590,13 +849,12 @@ async function uploadManagerDocument(e) {
   const path = `${ownerId}/${staffId}/${type}-${Date.now()}-${file.name}`;
   const up = await db.storage.from('documents').upload(path, file);
   if (up.error) return alert(up.error.message || 'Could not store the file');
-  const url = db.storage.from('documents').getPublicUrl(path);
   const saved = await db.from('documents').insert({
     owner_id: ownerId,
     staff_id: staffId,
     type,
     file_name: file.name,
-    file_url: url.data.publicUrl
+    file_url: path
   });
   if (saved.error) return alert(saved.error.message || 'Could not save the document');
   await renderManagerDocuments();
@@ -615,6 +873,40 @@ async function renderManagerKeypad() {
   await renderKeypadDevices();
 }
 
+function managerDocAllowed(doc) {
+  const type = String(doc.type || '').trim().toLowerCase();
+  if (!['contract', 'other', 'written_statement', 'handbook'].includes(type)) return false;
+  const blob = `${doc.type || ''} ${doc.file_url || ''} ${doc.file_name || ''}`.toLowerCase();
+  return !/(p45|photo[_-]?id|passport|right[_-]?to[_-]?work|share[_-]?code|(^|[^a-z])rtw([^a-z]|$))/.test(blob);
+}
+
+function managerStatusLabel(row) {
+  if (row.revoked_at) return 'Removed';
+  if (row.user_id) return 'Accepted';
+  return 'Waiting to accept';
+}
+
+function managerAuditText(row) {
+  const detail = row.detail && typeof row.detail === 'object' ? row.detail : {};
+  const who = detail.name || detail.email || '';
+  const labels = {
+    employee_added: 'Added an employee',
+    employee_edited: 'Edited an employee',
+    holiday_changed: 'Changed holiday',
+    clock_insert: 'Added a clock time',
+    clock_update: 'Changed a clock time',
+    clock_delete: 'Removed a clock time',
+    manager_invited: 'Invited a manager',
+    manager_accepted: 'Accepted an invite',
+    manager_permissions: 'Changed permissions',
+    manager_removed: 'Removed a manager',
+    keypad_paired: 'Paired a keypad',
+    keypad_removed: 'Removed a keypad'
+  };
+  const action = labels[row.action] || 'Made a change';
+  return who ? `${action} · ${who}` : action;
+}
+
 async function renderOwnerManagers() {
   const host = document.getElementById('owner-managers');
   if (!host || !currentUser) return;
@@ -625,7 +917,15 @@ async function renderOwnerManagers() {
   }
   const staff = await db.from('staff').select('id, name, email').eq('owner_id', currentUser.id).eq('archived', false).order('name');
   const staffRows = staff.data || [];
-  const active = (listed.data || []).filter((row) => !row.revoked_at);
+  const rows = listed.data || [];
+  const byId = {};
+  rows.forEach((row) => { byId[row.id] = row.name || row.email; });
+  const audit = await db.from('manager_audit').select('id, manager_id, actor_email, action, detail, created_at').eq('owner_id', currentUser.id).order('created_at', { ascending: false }).limit(40);
+  const activity = audit.error ? '' : (audit.data || []).map((row) => {
+    const person = byId[row.manager_id] || row.actor_email || 'Manager';
+    const when = typeof formatStamp === 'function' ? formatStamp(row.created_at) : '';
+    return `<div style="padding:0.4rem 0; border-bottom:1px solid #f1f5f9; font-size:0.9rem;"><strong>${esc(person)}</strong> · ${esc(managerAuditText(row))}${when ? ` · ${esc(when)}` : ''}</div>`;
+  }).join('');
   host.innerHTML = `
     <form id="owner-invite-form" style="display:flex; flex-direction:column; gap:0.5rem; max-width:420px; margin:0.75rem 0 1rem;">
       <input id="invite-name" placeholder="Manager name" required>
@@ -636,21 +936,38 @@ async function renderOwnerManagers() {
           ${staffRows.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}${s.email ? ' · ' + esc(s.email) : ''}</option>`).join('')}
         </select>
       </label>
+      <fieldset style="border:1px solid #e2e8f0; border-radius:8px; padding:0.6rem 0.75rem; margin:0;">
+        <legend style="padding:0 0.3rem;">Permissions</legend>
+        <p style="color:#64748b; font-size:0.85rem; margin:0 0 0.35rem;">All off until you tick them.</p>
+        ${MANAGER_PERMS.map(([key, label]) => `
+          <label style="display:block; font-size:0.9rem; margin:0.25rem 0;"><input type="checkbox" id="invite-perm-${key}" data-invite-perm="${key}"> ${esc(label)}</label>
+        `).join('')}
+      </fieldset>
       <button type="submit">Send invite</button>
-      <p style="color:#64748b; font-size:0.85rem; margin:0;">They confirm their email, log in, and accept. There is no separate email from this screen.</p>
+      <p style="color:#64748b; font-size:0.85rem; margin:0;">An email is sent to this address. They log in with it and accept. If they have no account, they create one with this same email first.</p>
     </form>
-    ${active.map((row) => `
-      <div style="border:1px solid #e2e8f0; border-radius:10px; padding:0.75rem; margin-bottom:0.6rem; max-width:520px;">
+    ${rows.map((row) => {
+      const removed = !!row.revoked_at;
+      return `
+      <div style="border:1px solid #e2e8f0; border-radius:10px; padding:0.75rem; margin-bottom:0.6rem; max-width:520px; ${removed ? 'opacity:0.72;' : ''}">
         <strong>${esc(row.name || row.email)}</strong>
-        <div style="color:#64748b; font-size:0.85rem;">${esc(row.email)} · ${row.user_id ? 'Signed in' : 'Waiting for them to accept'}</div>
+        <div style="color:#64748b; font-size:0.85rem;">${esc(row.email)} · ${esc(managerStatusLabel(row))}</div>
+        ${removed ? '' : `
         <div style="display:flex; flex-wrap:wrap; gap:0.75rem; margin:0.6rem 0;">
           ${MANAGER_PERMS.map(([key, label]) => `
             <label style="font-size:0.9rem;"><input type="checkbox" data-perm="${esc(row.id)}" data-key="${key}" ${row['perm_' + key] ? 'checked' : ''}> ${esc(label)}</label>
           `).join('')}
         </div>
         <button type="button" data-remove-manager="${esc(row.id)}" style="background:white; color:#b91c1c; border:1px solid #fecaca;">Remove manager</button>
-      </div>
-    `).join('') || '<p style="color:#64748b;">No managers yet.</p>'}
+        ${row.user_id ? '' : `<button type="button" data-resend-invite="${esc(row.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0; margin-left:0.4rem;">Resend email</button>`}
+        `}
+      </div>`;
+    }).join('') || '<p style="color:#64748b;">No managers yet.</p>'}
+    <h4 style="margin:1.25rem 0 0.35rem;">Manager activity</h4>
+    <p style="color:#64748b; font-size:0.85rem; margin:0 0 0.4rem;">Read only. Who did what, and when.</p>
+    <div style="max-width:640px;">
+      ${audit.error ? `<p style="color:#b45309;">Activity could not be loaded. ${esc(audit.error.message || '')}</p>` : (activity || '<p style="color:#64748b;">No manager activity yet.</p>')}
+    </div>
   `;
   document.getElementById('owner-invite-form').onsubmit = sendManagerInvite;
   host.querySelectorAll('[data-perm]').forEach((box) => {
@@ -659,6 +976,9 @@ async function renderOwnerManagers() {
   host.querySelectorAll('[data-remove-manager]').forEach((btn) => {
     btn.onclick = () => removeOwnerManager(btn.getAttribute('data-remove-manager'));
   });
+  host.querySelectorAll('[data-resend-invite]').forEach((btn) => {
+    btn.onclick = () => resendManagerInvite(btn.getAttribute('data-resend-invite'), btn);
+  });
 }
 
 async function sendManagerInvite(e) {
@@ -666,10 +986,47 @@ async function sendManagerInvite(e) {
   const name = document.getElementById('invite-name').value.trim();
   const email = document.getElementById('invite-email').value.trim();
   const staffId = document.getElementById('invite-staff').value || null;
-  const { error } = await db.rpc('invite_manager', { p_email: email, p_name: name, p_staff_id: staffId });
-  if (error) return alert(error.message || 'Could not invite that manager');
-  alert('Invite saved. Ask them to confirm their email, log in, and accept.');
+  const perms = {};
+  MANAGER_PERMS.forEach(([key]) => {
+    const box = document.getElementById('invite-perm-' + key);
+    perms[key] = !!(box && box.checked);
+  });
+  const invited = await db.rpc('invite_manager', { p_email: email, p_name: name, p_staff_id: staffId });
+  if (invited.error) return alert(invited.error.message || 'Could not invite that manager');
+  const saved = await db.rpc('set_manager_permissions', { p_id: invited.data, p_perms: perms });
+  if (saved.error) {
+    await db.rpc('remove_manager', { p_id: invited.data });
+    return alert('The invite was not kept, because the permissions could not be saved. Nothing was left switched on. ' + (saved.error.message || ''));
+  }
+  try {
+    await emailManagerInvite(invited.data);
+    alert('Invite emailed to ' + email + '. They log in with that email and accept. Ask them to check junk mail.');
+  } catch (err) {
+    alert('The invite is saved, but the email was not sent. Use Resend email. ' + (err.message || err));
+  }
   await renderOwnerManagers();
+}
+
+async function emailManagerInvite(managerId) {
+  await sendEmail({ action: 'manager-invite', manager_id: managerId });
+}
+
+async function resendManagerInvite(id, button) {
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Sending…';
+  }
+  try {
+    await emailManagerInvite(id);
+    alert('Invite emailed again. Ask them to check junk mail.');
+  } catch (err) {
+    alert('The email was not sent. ' + (err.message || err));
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = 'Resend email';
+    }
+  }
 }
 
 async function saveManagerPerms(id) {

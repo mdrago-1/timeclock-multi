@@ -28,7 +28,11 @@ function json(req, body, status = 200) {
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({
-    "&": "&", "<": "<", ">": ">", '"': """, "'": "&#39;",
+    "&": "&",
+    "<": "<",
+    ">": ">",
+    '"': """,
+    "'": "&#39;",
   }[c]));
 }
 
@@ -222,17 +226,62 @@ Deno.serve(async (req) => {
     if (!user) return json(req, { error: "Please log in" }, 401);
 
     const body = await req.json();
+    const admin = adminClient();
+
+    if (body.action === "manager-invite") {
+      const managerId = body.manager_id;
+      if (!managerId) return json(req, { error: "Missing manager" }, 400);
+      const { data: row, error: rowError } = await admin
+        .from("business_managers")
+        .select("id, email, name, owner_id, revoked_at")
+        .eq("id", managerId)
+        .eq("owner_id", user.id)
+        .is("revoked_at", null)
+        .maybeSingle();
+      if (rowError || !row?.email) return json(req, { error: "Invite not found" }, 403);
+      const { data: profile } = await admin
+        .from("profiles")
+        .select("shop_name")
+        .eq("id", user.id)
+        .maybeSingle();
+      const shop = profile?.shop_name || "a business";
+      const who = row.name || "there";
+      const html = `
+        <div style="font-family:Inter,system-ui,sans-serif;color:#0f172a;max-width:480px;">
+          <h2 style="margin:0 0 0.5rem;">You're invited to Time Rogue</h2>
+          <p>Hello ${escapeHtml(who)},</p>
+          <p>You have been invited to help run <strong>${escapeHtml(shop)}</strong>.</p>
+          <p>This invite does not include pay, bank details, or starter-form files.</p>
+          <p><a href="https://timerogue.app" style="display:inline-block;background:#0f172a;color:white;text-decoration:none;padding:0.7rem 1rem;border-radius:8px;">Open Time Rogue</a></p>
+          <p>Log in with <strong>${escapeHtml(row.email)}</strong> using Business login, then accept the invite.</p>
+          <p style="color:#64748b;font-size:0.9rem;">If you do not have an account yet, choose Start free and use this same email. Confirm that email, log in, and accept. Do not create a separate business.</p>
+        </div>`;
+      return json(req, await sendResend(row.email, `You're invited to help run ${shop}`, html));
+    }
+
     const staffId = body.staff_id;
     if (!staffId) return json(req, { error: "Missing staff_id" }, 400);
 
-    const admin = adminClient();
     const { data: staff, error: staffError } = await admin
       .from("staff")
       .select("id, name, email, pin, hourly_rate, starter_form_data, owner_id")
       .eq("id", staffId)
-      .eq("owner_id", user.id)
       .maybeSingle();
-    if (staffError || !staff?.email) return json(req, { error: "Staff member not found or has no email" }, 403);
+    if (staffError || !staff) return json(req, { error: "Staff member not found" }, 403);
+
+    let allowed = staff.owner_id === user.id;
+    if (!allowed) {
+      const { data: mgr } = await admin
+        .from("business_managers")
+        .select("perm_schedule, perm_timesheets")
+        .eq("user_id", user.id)
+        .eq("owner_id", staff.owner_id)
+        .is("revoked_at", null)
+        .maybeSingle();
+      if (body.action === "shifts") allowed = !!mgr?.perm_schedule;
+      else if (body.action === "timesheet") allowed = !!mgr?.perm_timesheets;
+    }
+    if (!allowed || !staff.email) return json(req, { error: "Staff member not found or has no email" }, 403);
 
     if (body.action === "portal-invite") {
       const start = staff.starter_form_data?.agreed_start_date || "";
@@ -264,7 +313,7 @@ Deno.serve(async (req) => {
       const { data: schedules, error } = await admin
         .from("schedules")
         .select("date, start_time, end_time, name")
-        .eq("owner_id", user.id)
+        .eq("owner_id", staff.owner_id)
         .eq("name", staff.name)
         .gte("date", body.start_date)
         .lte("date", body.end_date)
@@ -280,7 +329,7 @@ Deno.serve(async (req) => {
         .from("clocks")
         .select("timestamp, type")
         .eq("staff_id", staff.id)
-        .eq("owner_id", user.id)
+        .eq("owner_id", staff.owner_id)
         .gte("timestamp", body.start_iso)
         .lte("timestamp", body.end_iso)
         .order("timestamp");

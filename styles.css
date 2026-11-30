@@ -385,6 +385,8 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
 
 @media (max-width: 640px) {
   #admin-screen.screen.active,
+  #manager-screen.screen.active,
+  #manager-invite-screen.screen.active,
   #member-screen.screen.active,
   #admin-password-screen.screen.active,
   #member-login-screen.screen.active {
@@ -396,8 +398,9 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
   }
 }
 
-/* Admin navigation. Scoped so login, the employee portal and the keypad are unchanged. */
-#admin-screen.screen.active {
+/* Admin and manager navigation. Scoped so login, the employee portal and the keypad are unchanged. */
+#admin-screen.screen.active,
+#manager-screen.screen.active {
   display: flex;
   flex-direction: column;
 }
@@ -405,17 +408,23 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
   width: 100%;
   flex: none;
 }
-#admin-screen .admin-body {
+#admin-screen .admin-body,
+#manager-screen .admin-body {
   display: flex;
   align-items: stretch;
   flex: 1;
   min-width: 0;
 }
-#admin-screen .admin-main {
+#admin-screen .admin-main,
+#manager-screen .admin-main {
   flex: 1;
   min-width: 0;
 }
-#admin-screen .tabs {
+#manager-screen #manager-panel {
+  padding: 1rem 1rem 2rem;
+}
+#admin-screen .tabs,
+#manager-screen .tabs {
   display: flex;
   flex-direction: column;
   width: 112px;
@@ -432,7 +441,8 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
   align-self: flex-start;
   max-height: 100vh;
 }
-#admin-screen .tab {
+#admin-screen .tab,
+#manager-screen .tab {
   position: relative;
   flex: none;
   display: flex;
@@ -453,23 +463,27 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
   white-space: normal;
   text-align: center;
 }
-#admin-screen .tab.active {
+#admin-screen .tab.active,
+#manager-screen .tab.active {
   color: #0f172a;
   background: #e8e8e8;
   border-bottom: none;
   box-shadow: inset 3px 0 0 #0f172a;
 }
-#admin-screen .nav-icon {
+#admin-screen .nav-icon,
+#manager-screen .nav-icon {
   width: 22px;
   height: 22px;
   display: block;
   flex: none;
 }
-#admin-screen .nav-label {
+#admin-screen .nav-label,
+#manager-screen .nav-label {
   display: block;
   max-width: 100%;
 }
-#admin-screen .nav-icon-wrap {
+#admin-screen .nav-icon-wrap,
+#manager-screen .nav-icon-wrap {
   position: relative;
   display: block;
   width: 22px;
@@ -486,13 +500,16 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
 
 @media (max-width: 1024px),
        (orientation: portrait) and (max-width: 1080px) and (pointer: coarse) {
-  #admin-screen.screen.active {
+  #admin-screen.screen.active,
+  #manager-screen.screen.active {
     padding-bottom: calc(4.6rem + env(safe-area-inset-bottom, 0px));
   }
-  #admin-screen .admin-body {
+  #admin-screen .admin-body,
+  #manager-screen .admin-body {
     display: block;
   }
-  #admin-screen .tabs {
+  #admin-screen .tabs,
+  #manager-screen .tabs {
     position: fixed;
     left: 0;
     right: 0;
@@ -510,18 +527,21 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
     border-right: none;
     border-top: 1px solid #e5e1de;
   }
-  #admin-screen .tab {
+  #admin-screen .tab,
+  #manager-screen .tab {
     flex: 1;
     min-width: 0;
     padding: 0.3rem 0.05rem;
     box-shadow: none;
     font-size: 0.62rem;
   }
-  #admin-screen .tab.active {
+  #admin-screen .tab.active,
+  #manager-screen .tab.active {
     background: transparent;
     box-shadow: inset 0 -3px 0 #0f172a;
   }
-  #admin-screen .nav-label {
+  #admin-screen .nav-label,
+  #manager-screen .nav-label {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -531,5 +551,19 @@ table, th, td { font-family: Inter, system-ui, sans-serif; }
 #admin-screen > .admin-header,
 #member-screen > .admin-header {
   padding-top: calc(1rem + env(safe-area-inset-top, 0px));
+}
+#manager-screen > .admin-header,
+#manager-invite-screen > .admin-header {
+  padding-top: calc(1rem + env(safe-area-inset-top, 0px));
+  padding-left: calc(1.5rem + env(safe-area-inset-left, 0px));
+  padding-right: calc(1.5rem + env(safe-area-inset-right, 0px));
+}
+#manager-invite-screen.screen.active {
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+#manager-screen > .admin-header button,
+#manager-invite-screen > .admin-header button {
+  min-height: 44px;
+  padding: 0.55rem 0.9rem;
 }
 

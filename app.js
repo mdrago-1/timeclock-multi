@@ -396,7 +396,7 @@ function isPaid() {
   return isUserPaid;
 }
 
-function appConfirm(message) {
+function appConfirm(message, yesLabel) {
   return new Promise(resolve => {
     let modal = document.getElementById('app-confirm-modal');
     if (!modal) {
@@ -415,6 +415,7 @@ function appConfirm(message) {
       document.body.appendChild(modal);
     }
     document.getElementById('app-confirm-msg').textContent = message;
+    document.getElementById('app-confirm-ok').textContent = yesLabel || 'OK';
     modal.style.display = 'flex';
     const cleanup = (result) => {
       modal.style.display = 'none';
@@ -575,16 +576,26 @@ function showChooser() {
 window.showChooser = showChooser;
 
 async function exitAdmin() {
-  const btn = document.getElementById('exit-admin');
-  if (btn) {
+  const buttons = ['exit-admin', 'exit-manager', 'exit-manager-invite']
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  buttons.forEach((btn) => {
+    if (!btn.dataset.exitLabel) btn.dataset.exitLabel = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Signing out…';
-  }
+  });
+  const restoreExitButtons = () => {
+    buttons.forEach((btn) => {
+      btn.disabled = false;
+      btn.textContent = btn.dataset.exitLabel || 'Exit';
+    });
+  };
   const accessToken = readStoredAccessToken();
   // Drop the saved login before any waiting, so a reload cannot reopen the dashboard.
   try { db.auth.stopAutoRefresh(); } catch (err) { /* refresh may already be stopped */ }
   markBusinessSignedOut();
   currentUser = null;
+  managerAccess = null;
   clearKeypadSession();
   closeBusinessLogin();
   showAuth();
@@ -606,6 +617,7 @@ async function exitAdmin() {
     } catch (err) { /* this browser is already signed out */ }
   }
   clearLocalAuth();
+  restoreExitButtons();
 }
 
 function readStoredAccessToken() {
@@ -1034,17 +1046,20 @@ async function openBusinessHome() {
   try {
     const res = await db.rpc('my_manager_access');
     if (!res.error && res.data && res.data.owner_id) access = res.data;
-  } catch (err) { /* owner home if the manager check is unavailable */ }
+  } catch (err) { /* treat as not a manager */ }
+
   let ownsStaff = false;
   if (currentUser) {
     const owned = await db.from('staff').select('id').eq('owner_id', currentUser.id).limit(1);
     ownsStaff = !!(owned.data && owned.data.length);
   }
+
   if (access && !ownsStaff && typeof showManagerHome === 'function') {
     managerAccess = access;
     await showManagerHome();
     return;
   }
+
   if (!ownsStaff && typeof showManagerInvites === 'function') {
     try {
       const pending = await db.rpc('my_pending_manager_invites');
@@ -1053,10 +1068,54 @@ async function openBusinessHome() {
         showManagerInvites(invites);
         return;
       }
-    } catch (err) { /* no invite screen */ }
+    } catch (err) { /* no invite list */ }
+  }
+
+  let staffProfile = null;
+  try {
+    const rpc = await db.rpc('my_staff_profile');
+    staffProfile = Array.isArray(rpc.data) ? rpc.data[0] : rpc.data;
+    if (staffProfile && !staffProfile.id) staffProfile = null;
+  } catch (err) { /* not an employee */ }
+
+  const existing = await existingBusinessProfile();
+  if (ownsStaff || (existing && !staffProfile && !access)) {
+    await refreshPaidStatus();
+    showAdmin();
+    return;
+  }
+
+  const yes = await appConfirm('Create a new business with this email?', 'Yes');
+  if (!yes) {
+    if (access && typeof showManagerHome === 'function') {
+      managerAccess = access;
+      await showManagerHome();
+      return;
+    }
+    if (staffProfile && typeof showMemberPortal === 'function') {
+      showMemberPortal(staffProfile);
+      return;
+    }
+    showAuth();
+    return;
   }
   await refreshPaidStatus();
   showAdmin();
+}
+
+async function existingBusinessProfile() {
+  if (!currentUser) return false;
+  const { data } = await db.from('profiles')
+    .select('paid, plan, trial_ends_at, essential_paid, subscription_status')
+    .eq('id', currentUser.id)
+    .maybeSingle();
+  if (!data) return false;
+  if (data.paid || data.essential_paid) return true;
+  if (data.plan === 'essential' || data.plan === 'full' || data.plan === 'expired') return true;
+  if (data.subscription_status === 'active' || data.subscription_status === 'trialing') return true;
+  if (data.plan === 'trial' && data.trial_ends_at) return true;
+  if (data.trial_ends_at && !data.plan) return true;
+  return false;
 }
 
 function renderTrialBanner() {
@@ -2059,6 +2118,27 @@ function holidayBalance(staff, clocks, yearStart, today) {
   };
 }
 
+function documentStoragePath(value) {
+  if (!value) return '';
+  const raw = String(value).split('?')[0];
+  const markers = ['/object/public/documents/', '/object/sign/documents/', '/documents/'];
+  for (const marker of markers) {
+    const at = raw.indexOf(marker);
+    if (at >= 0) {
+      const path = raw.slice(at + marker.length);
+      try { return decodeURIComponent(path); } catch (err) { return path; }
+    }
+  }
+  return raw.replace(/^\/+/, '');
+}
+
+async function signedDocumentUrl(value) {
+  const path = documentStoragePath(value);
+  if (!path) return '';
+  const { data } = await db.storage.from('documents').createSignedUrl(path, 60 * 60);
+  return data?.signedUrl || '';
+}
+
 function formatStamp(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -2200,12 +2280,14 @@ async function loadStatutory() {
       <div style="flex:1; min-width:240px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
         <strong>Written Statement of Particulars</strong>
         <p style="font-size:0.85rem; color:#64748b;">${wop ? 'Uploaded' : 'Not yet uploaded'}</p>
+        <p id="statutory-wop-link" style="font-size:0.85rem; margin:0.25rem 0;"></p>
         <input type="file" id="upload-wop" accept=".pdf" style="margin:0.5rem 0;">
         <button type="button" onclick="uploadStatutory('written_statement')">Upload</button>
       </div>
       <div style="flex:1; min-width:240px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
         <strong>Employee Handbook</strong>
         <p style="font-size:0.85rem; color:#64748b;">${handbook ? 'Uploaded' : 'Not yet uploaded'}</p>
+        <p id="statutory-handbook-link" style="font-size:0.85rem; margin:0.25rem 0;"></p>
         <input type="file" id="upload-handbook" accept=".pdf" style="margin:0.5rem 0;">
         <button type="button" onclick="uploadStatutory('handbook')">Upload</button>
       </div>
@@ -2227,6 +2309,17 @@ async function loadStatutory() {
       <button type="button" onclick="emailStatutory()" style="margin-left:0.5rem;">Email to selected</button>
     </div>
   `;
+  if (wop?.file_path) fillSignedLink('statutory-wop-link', wop.file_path, 'Download written statement');
+  if (handbook?.file_path) fillSignedLink('statutory-handbook-link', handbook.file_path, 'Download handbook');
+}
+
+async function fillSignedLink(elementId, path, label) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const url = await signedDocumentUrl(path);
+  el.innerHTML = url
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(label)}</a>`
+    : '<span style="color:#b45309;">Could not open this file</span>';
 }
 
 async function uploadStatutory(type) {
@@ -2679,17 +2772,8 @@ async function openEmployeeProfile(staffId) {
   if (docs && docs.length) {
     const items = [];
     for (const d of docs) {
-      let path = d.file_url;
-      // Extract path if a full public URL was stored
-      if (path && path.includes('/documents/')) {
-        path = path.split('/documents/')[1];
-      }
-      let url = '#';
-      if (path) {
-        const { data: signed } = await db.storage.from('documents').createSignedUrl(path, 60 * 60); // 1 hour
-        url = signed?.signedUrl || '#';
-      }
-      items.push(`<div style="margin:0.5rem 0;"><a href="${url}" target="_blank">${d.file_name || d.type}</a> (${d.type})</div>`);
+      const url = await signedDocumentUrl(d.file_url);
+      items.push(`<div style="margin:0.5rem 0;"><a href="${esc(url || '#')}" target="_blank" rel="noopener">${esc(d.file_name || d.type)}</a> (${esc(d.type)})</div>`);
     }
     docsHtml = items.join('');
   }
