@@ -4,10 +4,12 @@ let currentStaff = null;
 let currentUser = null;
 let managerAccess = null;
 let selectedRange = 'this-week';
+let timesheetWeekOffset = 0;
 let timesheetTimer = null;
 let timesheetGrid = null;
 let timesheetActor = null;
 let timesheetLoadError = '';
+let timesheetLoadToken = 0;
 let currentWeekOffset = 0;
 let ADMIN_PASSWORD = localStorage.getItem('admin_password') || 'Admin0506';
 const MAX_LOGO_SIZE = 2 * 1024 * 1024; // 2 MB
@@ -3177,29 +3179,76 @@ function timesheetLockedStaff(staffId) {
 }
 
 function getDateRange() {
-  if (selectedRange === 'this-week') return getWeekRange(0);
-  if (selectedRange === 'last-week') return getWeekRange(-1);
   if (selectedRange === 'custom') {
     const from = timesheetEl('date-from')?.value;
     const to = timesheetEl('date-to')?.value;
     if (!from || !to) return null;
     const start = parseLocalDate(from); start.setHours(0,0,0,0);
     const end = parseLocalDate(to); end.setHours(23,59,59,999);
+    if (start > end) return null;
     return { start, end };
   }
-  return null;
+  return getWeekRange(timesheetWeekOffset);
+}
+
+function timesheetRangeMessage() {
+  if (selectedRange !== 'custom') return '';
+  const from = timesheetEl('date-from')?.value;
+  const to = timesheetEl('date-to')?.value;
+  if (!from || !to) return 'Select start and end dates';
+  if (parseLocalDate(from) > parseLocalDate(to)) return 'Start date must be on or before the end date';
+  return '';
+}
+
+function rangeKey(range) {
+  if (!range) return '';
+  return toDateString(range.start) + '|' + toDateString(range.end);
 }
 
 function updateRangeDisplay() {
   const display = timesheetEl('range-display');
   if (!display) return;
-  const range = getDateRange();
-  if (range) {
-    display.textContent = `${formatDate(range.start)} – ${formatDate(range.end)}`;
-  } else {
-    display.textContent = selectedRange === 'custom' ? 'Select start and end dates' : '';
+  const waiting = timesheetRangeMessage();
+  if (waiting) {
+    display.textContent = waiting;
+    return;
   }
+  const range = getDateRange();
+  display.textContent = range ? `${formatDate(range.start)} – ${formatDate(range.end)}` : '';
 }
+
+function onTimesheetDates() {
+  updateRangeDisplay();
+  loadTimesheetSummary();
+}
+window.onTimesheetDates = onTimesheetDates;
+
+function shiftTimesheetWeek(delta) {
+  if (selectedRange === 'custom') {
+    const fromEl = timesheetEl('date-from');
+    const toEl = timesheetEl('date-to');
+    const from = fromEl && fromEl.value;
+    const to = toEl && toEl.value;
+    if (!from || !to || parseLocalDate(from) > parseLocalDate(to)) {
+      updateRangeDisplay();
+      loadTimesheetSummary();
+      return;
+    }
+    const start = parseLocalDate(from);
+    const end = parseLocalDate(to);
+    start.setDate(start.getDate() + delta * 7);
+    end.setDate(end.getDate() + delta * 7);
+    fromEl.value = toDateString(start);
+    toEl.value = toDateString(end);
+    updateRangeDisplay();
+    loadTimesheetSummary();
+    return;
+  }
+  timesheetWeekOffset += delta;
+  updateRangeDisplay();
+  loadTimesheetSummary();
+}
+window.shiftTimesheetWeek = shiftTimesheetWeek;
 
 async function loadTimesheets(actor) {
   timesheetActor = actor || null;
@@ -3211,10 +3260,14 @@ async function loadTimesheets(actor) {
       <button onclick="setRange('this-week')">This Week</button>
       <button onclick="setRange('last-week')">Last Week</button>
       <button onclick="setRange('custom')">Custom</button>
-      <div id="range-display" style="margin:0.75rem 0; font-weight:600; color:#2563eb;"></div>
-      <div id="custom-range" style="display:none; margin:0.5rem 0;">
-        <label>Start date<br><input type="date" id="date-from" onchange="updateRangeDisplay()"></label>
-        <label style="margin-left:1rem;">End date<br><input type="date" id="date-to" onchange="updateRangeDisplay()"></label>
+      <div style="display:flex; align-items:center; gap:1rem; margin:0.75rem 0;">
+        <button type="button" onclick="shiftTimesheetWeek(-1)" style="font-size:1.2rem;">${esc('< Previous week')}</button>
+        <div id="range-display" style="margin:0; flex:1; text-align:center; font-weight:600; color:#2563eb;"></div>
+        <button type="button" onclick="shiftTimesheetWeek(1)" style="font-size:1.2rem;">${esc('Next week >')}</button>
+      </div>
+      <div id="custom-range" style="display:${selectedRange === 'custom' ? 'block' : 'none'}; margin:0.5rem 0;">
+        <label>Start date<br><input type="date" id="date-from" onchange="onTimesheetDates()"></label>
+        <label style="margin-left:1rem;">End date<br><input type="date" id="date-to" onchange="onTimesheetDates()"></label>
       </div>
       <button type="button" data-export-button onclick="openExportMenu(this, 'timesheets')">Export</button>
     </div>
@@ -3398,6 +3451,7 @@ async function buildTimesheetModel() {
   });
   return {
     rangeLabel: `${formatDate(range.start)} – ${formatDate(range.end)}`,
+    rangeKey: rangeKey(range),
     dates,
     people,
     omitPay: !includePay,
@@ -3435,9 +3489,17 @@ function timesheetCellPlain(cell) {
 async function loadTimesheetSummary() {
   const summary = timesheetEl('timesheet-summary');
   if (!summary) return;
+  const token = ++timesheetLoadToken;
   const range = getDateRange();
-  if (!range) return;
+  if (!range) {
+    timesheetGrid = null;
+    const message = timesheetRangeMessage();
+    summary.innerHTML = message ? `<p>${esc(message)}</p>` : '';
+    return;
+  }
   const model = await buildTimesheetModel();
+  if (token !== timesheetLoadToken) return;
+  if (rangeKey(getDateRange()) !== rangeKey(range)) return;
   timesheetGrid = model;
   if (!model) {
     summary.innerHTML = timesheetLoadError ? `<p style="color:#dc2626;">${esc(timesheetLoadError)}</p>` : '';
@@ -3503,10 +3565,36 @@ function csvField(value) {
   return '"' + String(value ?? '').replace(/"/g, '""') + '"';
 }
 
-function timesheetFileName(ext, kind) {
+function timesheetFileName(ext, kind, rangeLabel) {
   const who = kind === 'staff' ? 'staff' : 'owner';
-  const label = (timesheetGrid?.rangeLabel || 'timesheet').replace(/[^0-9A-Za-z]+/g, '-').replace(/^-|-$/g, '');
+  const label = (rangeLabel || '').replace(/[^0-9A-Za-z]+/g, '-').replace(/^-|-$/g, '');
   return `timesheet-${who}-${label || 'export'}.${ext}`;
+}
+
+async function timesheetModelForExport(kind) {
+  const key = rangeKey(getDateRange());
+  if (!key) {
+    timesheetGrid = null;
+    alert('Select a date range first');
+    return null;
+  }
+  const built = await buildTimesheetModel();
+  if (rangeKey(getDateRange()) !== key || !built || built.rangeKey !== key) {
+    timesheetGrid = null;
+    alert(getDateRange() ? (timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.') : 'Select a date range first');
+    return null;
+  }
+  timesheetGrid = built;
+  const model = timesheetExportModel(kind);
+  if (!model || model.rangeKey !== key) {
+    alert(timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.');
+    return null;
+  }
+  if (!model.people.length) {
+    alert('No employees to export.');
+    return null;
+  }
+  return model;
 }
 
 function timesheetExportModel(kind) {
@@ -3531,10 +3619,8 @@ function timesheetExportModel(kind) {
 }
 
 async function exportTimesheetCsv(kind) {
-  if (!timesheetGrid) await buildTimesheetModel().then(model => { timesheetGrid = model; });
-  const model = timesheetExportModel(kind);
-  if (!model) return alert(timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.');
-  if (!model.people.length) return alert('No employees to export.');
+  const model = await timesheetModelForExport(kind);
+  if (!model) return;
   const includePay = kind !== 'staff' && !model.omitPay;
   const header = ['Employee', ...model.dates.map(date => date.label), 'Total hours'];
   if (includePay) header.push('Pay');
@@ -3550,7 +3636,7 @@ async function exportTimesheetCsv(kind) {
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = timesheetFileName('csv', kind);
+  a.download = timesheetFileName('csv', kind, model.rangeLabel);
   a.click();
 }
 window.exportTimesheetCsv = exportTimesheetCsv;
@@ -3701,15 +3787,13 @@ function buildTimesheetPdf(model) {
 }
 
 async function exportTimesheetPdf(kind) {
-  if (!timesheetGrid) timesheetGrid = await buildTimesheetModel();
-  const model = timesheetExportModel(kind);
-  if (!model) return alert(timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.');
-  if (!model.people.length) return alert('No employees to export.');
+  const model = await timesheetModelForExport(kind);
+  if (!model) return;
   const pdf = buildTimesheetPdf(model);
   const blob = new Blob([pdf], { type: 'application/pdf' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = timesheetFileName('pdf', kind);
+  a.download = timesheetFileName('pdf', kind, model.rangeLabel);
   a.click();
 }
 window.exportTimesheetPdf = exportTimesheetPdf;
@@ -4086,6 +4170,8 @@ window.sendTimesheetToMember = sendTimesheetToMember;
 
 window.setRange = (r) => {
   selectedRange = r;
+  if (r === 'this-week') timesheetWeekOffset = 0;
+  if (r === 'last-week') timesheetWeekOffset = -1;
   const custom = timesheetEl('custom-range');
   if (custom) custom.style.display = r === 'custom' ? 'block' : 'none';
   updateRangeDisplay();
