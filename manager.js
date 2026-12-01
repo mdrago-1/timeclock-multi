@@ -3,11 +3,13 @@ let managerBusiness = null;
 let managerStaff = [];
 let managerTab = '';
 let managerWeekOffset = 0;
+let managerPayReady = true;
 
 const MANAGER_PERMS = [
   ['employees', 'Employees'],
   ['schedule', 'Schedule'],
   ['timesheets', 'Timesheets'],
+  ['pay', 'Pay'],
   ['holiday', 'Holiday'],
   ['documents', 'Documents'],
   ['keypad', 'Keypad']
@@ -48,7 +50,7 @@ function showManagerInvites(invites) {
   const rows = invites || [];
   box.innerHTML = `
     <h2 style="margin:0 0 0.5rem;">You've been invited</h2>
-    <p style="color:#475569;">Accept to help run that business. You will not see pay, bank details, or starter-form files.</p>
+    <p style="color:#475569;">Accept to help run that business. You will not see National Insurance, bank details, or starter-form files.</p>
     ${rows.map((row) => `
       <div style="border:1px solid #e2e8f0; border-radius:12px; padding:1rem; margin:0.75rem 0; background:white;">
         <strong>${esc(row.shop_name || 'A business')}</strong>
@@ -105,7 +107,7 @@ async function showManagerHome() {
   managerBusiness = !business.error && business.data ? business.data : { id: managerAccess.owner_id, shop_name: 'Business' };
   showManagerScreen();
   const tabs = document.getElementById('manager-tabs');
-  const allowed = MANAGER_PERMS.filter(([key]) => managerPerm(key));
+  const allowed = MANAGER_PERMS.filter(([key]) => key !== 'pay' && managerPerm(key));
   if (!managerTab || !allowed.some(([key]) => key === managerTab)) managerTab = allowed.length ? allowed[0][0] : '';
   if (tabs) {
     tabs.innerHTML = allowed.map(([key, label]) => `
@@ -125,7 +127,10 @@ async function showManagerHome() {
   if (!panel) return;
   const shop = esc(managerBusiness.shop_name || 'Business');
   const who = esc(managerAccess.name || managerAccess.email || 'Manager');
-  panel.innerHTML = `<p style="color:#64748b; margin:0 0 1rem;">${shop} · ${who}. Pay, bank details, and starter-form files are hidden.</p><div id="manager-body">Loading…</div>`;
+  const hidden = managerPerm('pay')
+    ? 'Bank details, National Insurance, P45s, photo ID, and starter-form files stay hidden.'
+    : 'Pay, bank details, National Insurance, P45s, photo ID, and starter-form files are hidden.';
+  panel.innerHTML = `<p style="color:#64748b; margin:0 0 1rem;">${shop} · ${who}. ${hidden}</p><div id="manager-body">Loading…</div>`;
   if (managerTab === 'employees') await renderManagerEmployees();
   else if (managerTab === 'schedule') await renderManagerSchedule();
   else if (managerTab === 'timesheets') await renderManagerTimesheets();
@@ -431,190 +436,18 @@ async function sendManagerShiftsToTeam() {
   alert(`Sent to ${sent} people. Wages are not included.`);
 }
 
-function clockTimeLabel(ts) {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
-function describePairedShift(shift, now) {
-  const events = shift.events || [];
-  const inn = events.find((entry) => entry.type === 'in');
-  const out = [...events].reverse().find((entry) => entry.type === 'out');
-  const breaks = [];
-  let openBreak = null;
-  events.forEach((entry) => {
-    if (entry.type === 'break_start') openBreak = entry;
-    else if (entry.type === 'break_end' && openBreak) {
-      breaks.push(clockTimeLabel(openBreak.timestamp) + '–' + clockTimeLabel(entry.timestamp));
-      openBreak = null;
-    }
-  });
-  if (openBreak) breaks.push(clockTimeLabel(openBreak.timestamp) + '–');
-  const figures = workedHours(events, now);
-  const date = inn ? toDateString(new Date(inn.timestamp)) : '';
-  return {
-    date,
-    dateLabel: date ? parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }) : '',
-    inn: inn ? clockTimeLabel(inn.timestamp) : '',
-    out: out ? clockTimeLabel(out.timestamp) : 'Not out',
-    breaks: breaks.length ? breaks.join(', ') : '—',
-    hours: figures.open && !out ? formatHours(figures.hours) + ' so far' : formatHours(shownHours(figures.hours))
-  };
-}
-
 async function renderManagerTimesheets() {
-  const body = document.getElementById('manager-body');
-  const error = await loadManagerStaff();
-  if (!body) return;
-  if (error) {
-    body.innerHTML = `<p style="color:#dc2626;">${esc(error.message)}</p>`;
+  if (typeof loadTimesheets !== 'function') {
+    const body = document.getElementById('manager-body');
+    if (body) body.innerHTML = '<p>Timesheets are not available.</p>';
     return;
   }
-  const week = getWeekRange(managerWeekOffset);
-  const fetchStart = new Date(week.start.getTime() - 36 * 60 * 60 * 1000);
-  const fetchEnd = new Date(week.end.getTime() + 36 * 60 * 60 * 1000);
-  const ownerId = managerOwnerId();
-  const { data: clocks, error: clockError } = await db.from('clocks').select('id, staff_id, type, timestamp').eq('owner_id', ownerId).gte('timestamp', fetchStart.toISOString()).lte('timestamp', fetchEnd.toISOString()).order('timestamp');
-  if (clockError) {
-    body.innerHTML = `<p style="color:#dc2626;">${esc(clockError.message)}</p>`;
-    return;
-  }
-  window._managerTimesheet = { staff: managerStaff, clocks: clocks || [], week };
-  const title = `${formatDate(week.start)} – ${formatDate(week.end)}`;
-  const now = new Date();
-  const weekStartKey = toDateString(week.start);
-  const weekEndKey = toDateString(week.end);
-  body.innerHTML = `
-    <div style="display:flex; align-items:center; gap:1rem; margin-bottom:1rem;">
-      <button type="button" id="mgr-time-prev">←</button>
-      <h3 style="margin:0; flex:1; text-align:center;">${esc(title)}</h3>
-      <button type="button" id="mgr-time-next">→</button>
-    </div>
-    <div style="margin-bottom:0.75rem;">
-      <button type="button" id="mgr-hours-csv" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Export CSV</button>
-      <button type="button" id="mgr-hours-pdf" style="background:white; color:#0f172a; border:1px solid #e2e8f0; margin-left:0.4rem;">Export PDF</button>
-      <span style="color:#64748b; font-size:0.85rem; margin-left:0.5rem;">Hours only. No pay.</span>
-    </div>
-    <p style="color:#64748b; font-size:0.9rem;">Paired shifts. You cannot change your own clock times.</p>
-    ${managerStaff.map((s) => {
-      const rows = (clocks || []).filter((clock) => clock.staff_id === s.id);
-      const paired = shiftsFromClocks(rows)
-        .map((shift) => describePairedShift(shift, now))
-        .filter((shift) => shift.date && shift.date >= weekStartKey && shift.date <= weekEndKey);
-      const lines = paired.map((shift) => `
-        <tr>
-          <td style="border:1px solid #e2e8f0; padding:0.4rem;">${esc(shift.dateLabel)}</td>
-          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.inn)}</td>
-          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.out)}</td>
-          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.breaks)}</td>
-          <td style="border:1px solid #e2e8f0; padding:0.4rem; text-align:center;">${esc(shift.hours)}</td>
-        </tr>`).join('') || '<tr><td colspan="5" style="border:1px solid #e2e8f0; padding:0.4rem; color:#94a3b8;">No shifts</td></tr>';
-      return `<div style="margin:0 0 1.25rem;"><strong>${esc(s.name)}</strong>${managerSelf(s.id) ? ' <span style="color:#64748b;">(you)</span>' : ''}
-        <table style="border-collapse:collapse; width:100%; background:white; margin-top:0.35rem;">
-          <thead><tr style="background:#f8fafc;"><th style="border:1px solid #e2e8f0; padding:0.4rem; text-align:left;">Date</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">In</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Out</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Breaks</th><th style="border:1px solid #e2e8f0; padding:0.4rem;">Hours</th></tr></thead>
-          <tbody>${lines}</tbody>
-        </table>
-      </div>`;
-    }).join('')}
-  `;
-  document.getElementById('mgr-time-prev').onclick = () => { managerWeekOffset -= 1; renderManagerTimesheets(); };
-  document.getElementById('mgr-time-next').onclick = () => { managerWeekOffset += 1; renderManagerTimesheets(); };
-  document.getElementById('mgr-hours-csv').onclick = exportManagerHoursCsv;
-  document.getElementById('mgr-hours-pdf').onclick = exportManagerHoursPdf;
-}
-
-function managerHoursModel() {
-  const stored = window._managerTimesheet;
-  if (!stored) return null;
-  const week = stored.week;
-  const now = new Date();
-  const dates = [];
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(week.start);
-    d.setDate(week.start.getDate() + i);
-    dates.push({
-      key: toDateString(d),
-      label: d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
-    });
-  }
-  const byStaff = {};
-  (stored.clocks || []).forEach((clock) => {
-    if (!byStaff[clock.staff_id]) byStaff[clock.staff_id] = [];
-    byStaff[clock.staff_id].push(clock);
+  await loadTimesheets({
+    ownerId: managerOwnerId(),
+    canPay: managerPerm('pay'),
+    selfStaffId: managerAccess && managerAccess.self_staff_id,
+    rootId: 'manager-body'
   });
-  const dayHours = {};
-  dates.forEach((date) => { dayHours[date.key] = 0; });
-  const people = (stored.staff || []).map((person) => {
-    const days = {};
-    let rowHours = 0;
-    dates.forEach((date) => {
-      const figures = dayFigures(byStaff[person.id] || [], date.key, now);
-      const shown = figures.notOut ? 0 : shownHours(figures.hours);
-      if (shown > 0) {
-        rowHours += shown;
-        dayHours[date.key] += shown;
-      }
-      days[date.key] = {
-        notOut: figures.notOut,
-        hoursLabel: figures.notOut ? 'Not out' : (shown > 0 ? formatHours(shown) : ''),
-        payLabel: ''
-      };
-    });
-    return {
-      name: person.name,
-      days,
-      totalHours: rowHours > 0 ? formatHours(rowHours) : '',
-      totalPay: ''
-    };
-  });
-  const weekHours = Object.values(dayHours).reduce((sum, hours) => sum + hours, 0);
-  return {
-    title: 'Time Rogue timesheet (staff)',
-    note: '',
-    omitPay: true,
-    hoursHeader: 'Total hours',
-    rangeLabel: `${formatDate(week.start)} – ${formatDate(week.end)}`,
-    dates,
-    people,
-    totals: {
-      days: Object.fromEntries(dates.map((date) => [date.key, {
-        hours: dayHours[date.key] > 0 ? formatHours(dayHours[date.key]) : '',
-        pay: ''
-      }])),
-      hours: weekHours > 0 ? formatHours(weekHours) : '',
-      pay: ''
-    }
-  };
-}
-
-function exportManagerHoursCsv() {
-  const model = managerHoursModel();
-  if (!model) return alert('Open Timesheets first.');
-  const header = ['Employee', ...model.dates.map((date) => date.label), 'Total hours'];
-  const lines = [header.map(csvField).join(',')];
-  model.people.forEach((person) => {
-    const row = [person.name, ...model.dates.map((date) => timesheetCellPlain(person.days[date.key])), person.totalHours];
-    lines.push(row.map(csvField).join(','));
-  });
-  const total = ['Total', ...model.dates.map((date) => timesheetCellPlain(model.totals.days[date.key])), model.totals.hours];
-  lines.push(total.map(csvField).join(','));
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'timesheet-staff-hours.csv';
-  a.click();
-}
-
-function exportManagerHoursPdf() {
-  const model = managerHoursModel();
-  if (!model) return alert('Open Timesheets first.');
-  const pdf = buildTimesheetPdf(model);
-  const blob = new Blob([pdf], { type: 'application/pdf' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'timesheet-staff-hours.pdf';
-  a.click();
 }
 
 async function renderManagerHoliday() {
@@ -886,9 +719,10 @@ function managerStatusLabel(row) {
   return 'Waiting to accept';
 }
 
-function managerAuditText(row) {
+function managerAuditText(row, names) {
   const detail = row.detail && typeof row.detail === 'object' ? row.detail : {};
-  const who = detail.name || detail.email || '';
+  let who = detail.name || detail.email || '';
+  if (!who && detail.staff_id && names && names[detail.staff_id]) who = names[detail.staff_id];
   const labels = {
     employee_added: 'Added an employee',
     employee_edited: 'Edited an employee',
@@ -910,13 +744,23 @@ function managerAuditText(row) {
 async function renderOwnerManagers() {
   const host = document.getElementById('owner-managers');
   if (!host || !currentUser) return;
-  const listed = await db.from('business_managers').select('id, email, name, user_id, revoked_at, staff_id, perm_employees, perm_schedule, perm_timesheets, perm_holiday, perm_documents, perm_keypad, created_at').eq('owner_id', currentUser.id).order('created_at', { ascending: false });
+  const withPay = 'id, email, name, user_id, revoked_at, staff_id, perm_employees, perm_schedule, perm_timesheets, perm_pay, perm_holiday, perm_documents, perm_keypad, created_at';
+  const withoutPay = 'id, email, name, user_id, revoked_at, staff_id, perm_employees, perm_schedule, perm_timesheets, perm_holiday, perm_documents, perm_keypad, created_at';
+  let listed = await db.from('business_managers').select(withPay).eq('owner_id', currentUser.id).order('created_at', { ascending: false });
+  if (listed.error && /perm_pay|schema cache|column/i.test(listed.error.message || '')) {
+    managerPayReady = false;
+    listed = await db.from('business_managers').select(withoutPay).eq('owner_id', currentUser.id).order('created_at', { ascending: false });
+  } else if (!listed.error) {
+    managerPayReady = true;
+  }
   if (listed.error) {
     host.innerHTML = `<p style="color:#b45309;">Manager invites are not available yet. ${esc(listed.error.message || '')}</p>`;
     return;
   }
   const staff = await db.from('staff').select('id, name, email').eq('owner_id', currentUser.id).eq('archived', false).order('name');
   const staffRows = staff.data || [];
+  const staffNames = {};
+  staffRows.forEach((s) => { staffNames[s.id] = s.name; });
   const rows = listed.data || [];
   const byId = {};
   rows.forEach((row) => { byId[row.id] = row.name || row.email; });
@@ -924,7 +768,7 @@ async function renderOwnerManagers() {
   const activity = audit.error ? '' : (audit.data || []).map((row) => {
     const person = byId[row.manager_id] || row.actor_email || 'Manager';
     const when = typeof formatStamp === 'function' ? formatStamp(row.created_at) : '';
-    return `<div style="padding:0.4rem 0; border-bottom:1px solid #f1f5f9; font-size:0.9rem;"><strong>${esc(person)}</strong> · ${esc(managerAuditText(row))}${when ? ` · ${esc(when)}` : ''}</div>`;
+    return `<div style="padding:0.4rem 0; border-bottom:1px solid #f1f5f9; font-size:0.9rem;"><strong>${esc(person)}</strong> · ${esc(managerAuditText(row, staffNames))}${when ? ` · ${esc(when)}` : ''}</div>`;
   }).join('');
   host.innerHTML = `
     <form id="owner-invite-form" style="display:flex; flex-direction:column; gap:0.5rem; max-width:420px; margin:0.75rem 0 1rem;">
@@ -940,8 +784,9 @@ async function renderOwnerManagers() {
         <legend style="padding:0 0.3rem;">Permissions</legend>
         <p style="color:#64748b; font-size:0.85rem; margin:0 0 0.35rem;">All off until you tick them.</p>
         ${MANAGER_PERMS.map(([key, label]) => `
-          <label style="display:block; font-size:0.9rem; margin:0.25rem 0;"><input type="checkbox" id="invite-perm-${key}" data-invite-perm="${key}"> ${esc(label)}</label>
+          <label style="display:block; font-size:0.9rem; margin:0.25rem 0;"><input type="checkbox" id="invite-perm-${key}" data-invite-perm="${key}" ${key === 'pay' && !managerPayReady ? 'disabled' : ''}> ${esc(label)}</label>
         `).join('')}
+        ${managerPayReady ? '' : '<p style="color:#b45309; font-size:0.9rem; margin:0.35rem 0 0;">The Pay tick cannot be saved until the database update is run. The other ticks still save.</p>'}
       </fieldset>
       <button type="submit">Send invite</button>
       <p style="color:#64748b; font-size:0.85rem; margin:0;">An email is sent to this address. They log in with it and accept. If they have no account, they create one with this same email first.</p>
@@ -955,8 +800,9 @@ async function renderOwnerManagers() {
         ${removed ? '' : `
         <div style="display:flex; flex-wrap:wrap; gap:0.75rem; margin:0.6rem 0;">
           ${MANAGER_PERMS.map(([key, label]) => `
-            <label style="font-size:0.9rem;"><input type="checkbox" data-perm="${esc(row.id)}" data-key="${key}" ${row['perm_' + key] ? 'checked' : ''}> ${esc(label)}</label>
+            <label style="font-size:0.9rem;"><input type="checkbox" data-perm="${esc(row.id)}" data-key="${key}" ${row['perm_' + key] ? 'checked' : ''} ${key === 'pay' && !managerPayReady ? 'disabled' : ''}> ${esc(label)}</label>
           `).join('')}
+          ${managerPayReady ? '' : '<p style="color:#b45309; font-size:0.85rem; margin:0.35rem 0 0;">Pay stays off until the database update is run.</p>'}
         </div>
         <button type="button" data-remove-manager="${esc(row.id)}" style="background:white; color:#b91c1c; border:1px solid #fecaca;">Remove manager</button>
         ${row.user_id ? '' : `<button type="button" data-resend-invite="${esc(row.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0; margin-left:0.4rem;">Resend email</button>`}
@@ -988,6 +834,7 @@ async function sendManagerInvite(e) {
   const staffId = document.getElementById('invite-staff').value || null;
   const perms = {};
   MANAGER_PERMS.forEach(([key]) => {
+    if (key === 'pay' && !managerPayReady) return;
     const box = document.getElementById('invite-perm-' + key);
     perms[key] = !!(box && box.checked);
   });
@@ -1032,7 +879,9 @@ async function resendManagerInvite(id, button) {
 async function saveManagerPerms(id) {
   const perms = {};
   document.querySelectorAll(`[data-perm="${id}"]`).forEach((box) => {
-    perms[box.getAttribute('data-key')] = box.checked;
+    const key = box.getAttribute('data-key');
+    if (key === 'pay' && !managerPayReady) return;
+    perms[key] = box.checked;
   });
   const { error } = await db.rpc('set_manager_permissions', { p_id: id, p_perms: perms });
   if (error) {

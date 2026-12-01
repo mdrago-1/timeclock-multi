@@ -6,6 +6,8 @@ let managerAccess = null;
 let selectedRange = 'this-week';
 let timesheetTimer = null;
 let timesheetGrid = null;
+let timesheetActor = null;
+let timesheetLoadError = '';
 let currentWeekOffset = 0;
 let ADMIN_PASSWORD = localStorage.getItem('admin_password') || 'Admin0506';
 const MAX_LOGO_SIZE = 2 * 1024 * 1024; // 2 MB
@@ -3144,12 +3146,42 @@ function formatDate(d) {
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
+function timesheetShowsPay() {
+  return !timesheetActor || !!timesheetActor.canPay;
+}
+
+function timesheetPayHidden() {
+  if (!timesheetActor) return false;
+  if (!timesheetShowsPay()) return true;
+  return !!(timesheetGrid && timesheetGrid.omitPay);
+}
+
+function timesheetBusinessId() {
+  if (timesheetActor && timesheetActor.ownerId) return timesheetActor.ownerId;
+  return currentUser && currentUser.id;
+}
+
+function timesheetRoot() {
+  const id = timesheetActor && timesheetActor.rootId ? timesheetActor.rootId : 'timesheets-tab';
+  return document.getElementById(id);
+}
+
+function timesheetEl(id) {
+  const root = timesheetRoot();
+  if (!root) return null;
+  return root.querySelector('#' + id);
+}
+
+function timesheetLockedStaff(staffId) {
+  return !!(timesheetActor && timesheetActor.selfStaffId && String(timesheetActor.selfStaffId) === String(staffId));
+}
+
 function getDateRange() {
   if (selectedRange === 'this-week') return getWeekRange(0);
   if (selectedRange === 'last-week') return getWeekRange(-1);
   if (selectedRange === 'custom') {
-    const from = document.getElementById('date-from')?.value;
-    const to = document.getElementById('date-to')?.value;
+    const from = timesheetEl('date-from')?.value;
+    const to = timesheetEl('date-to')?.value;
     if (!from || !to) return null;
     const start = parseLocalDate(from); start.setHours(0,0,0,0);
     const end = parseLocalDate(to); end.setHours(23,59,59,999);
@@ -3159,7 +3191,7 @@ function getDateRange() {
 }
 
 function updateRangeDisplay() {
-  const display = document.getElementById('range-display');
+  const display = timesheetEl('range-display');
   if (!display) return;
   const range = getDateRange();
   if (range) {
@@ -3169,8 +3201,10 @@ function updateRangeDisplay() {
   }
 }
 
-async function loadTimesheets() {
-  const tab = document.getElementById('timesheets-tab');
+async function loadTimesheets(actor) {
+  timesheetActor = actor || null;
+  const tab = timesheetRoot();
+  if (!tab) return;
   tab.innerHTML = `
     <h3>Hours Export</h3>
     <div style="margin-bottom:1rem;">
@@ -3190,12 +3224,23 @@ async function loadTimesheets() {
   loadTimesheetSummary();
   if (timesheetTimer) clearInterval(timesheetTimer);
   timesheetTimer = setInterval(() => {
-    const summary = document.getElementById('timesheet-summary');
-    const openTab = document.getElementById('timesheets-tab');
-    if (!summary || !openTab || !openTab.contains(summary)) {
-      clearInterval(timesheetTimer);
-      timesheetTimer = null;
-      return;
+    if (!timesheetActor) {
+      const summary = document.getElementById('timesheet-summary');
+      const openTab = document.getElementById('timesheets-tab');
+      if (!summary || !openTab || !openTab.contains(summary)) {
+        clearInterval(timesheetTimer);
+        timesheetTimer = null;
+        return;
+      }
+    } else {
+      const summary = timesheetEl('timesheet-summary');
+      const root = timesheetRoot();
+      const screen = document.getElementById('manager-screen');
+      if (!summary || !root || !root.contains(summary) || !screen || !screen.classList.contains('active')) {
+        clearInterval(timesheetTimer);
+        timesheetTimer = null;
+        return;
+      }
     }
     loadTimesheetSummary();
   }, 60000);
@@ -3203,20 +3248,82 @@ async function loadTimesheets() {
 
 async function buildTimesheetModel() {
   const range = getDateRange();
-  if (!range || !(await ownerSession())) return null;
+  if (!range) return null;
+  const businessId = timesheetBusinessId();
+  if (!businessId) return null;
+  if (!timesheetActor && !(await ownerSession())) return null;
+  timesheetLoadError = '';
   const now = new Date();
   const today = toDateString(now);
   const fetchStart = new Date(range.start.getTime() - 36 * 60 * 60 * 1000);
   const fetchEnd = new Date(range.end.getTime() + 36 * 60 * 60 * 1000);
-  const { data: clocks } = await db.from('clocks')
-    .select('*, staff(name, email)')
-    .eq('owner_id', currentUser.id)
-    .gte('timestamp', fetchStart.toISOString())
-    .lte('timestamp', fetchEnd.toISOString())
-    .order('timestamp');
-  const { data: staff } = await db.from('staff').select('id, name, email, hourly_rate, worker_type').eq('owner_id', currentUser.id).order('name');
-  const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
-  const history = rateQuery.error ? null : (rateQuery.data || []);
+  let clocks = [];
+  let staff = [];
+  let history = null;
+  let payMissing = false;
+  let payUnavailable = false;
+  let payNote = '';
+  const showPay = timesheetShowsPay();
+  if (!timesheetActor) {
+    const clockRes = await db.from('clocks')
+      .select('*, staff(name, email)')
+      .eq('owner_id', currentUser.id)
+      .gte('timestamp', fetchStart.toISOString())
+      .lte('timestamp', fetchEnd.toISOString())
+      .order('timestamp');
+    clocks = clockRes.data;
+    const staffRes = await db.from('staff').select('id, name, email, hourly_rate, worker_type').eq('owner_id', currentUser.id).order('name');
+    staff = staffRes.data;
+    const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
+    history = rateQuery.error ? null : (rateQuery.data || []);
+  } else {
+    const clockRes = await db.from('clocks')
+      .select('id, staff_id, type, timestamp')
+      .eq('owner_id', businessId)
+      .gte('timestamp', fetchStart.toISOString())
+      .lte('timestamp', fetchEnd.toISOString())
+      .order('timestamp');
+    if (clockRes.error) {
+      timesheetLoadError = clockRes.error.message || 'Could not load timesheets';
+      return null;
+    }
+    clocks = clockRes.data || [];
+    const staffRes = await db.rpc('manager_staff_rows');
+    if (staffRes.error) {
+      timesheetLoadError = staffRes.error.message || 'Could not load employees';
+      return null;
+    }
+    staff = (staffRes.data || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    if (showPay) {
+      const payRes = await db.rpc('manager_pay_rates');
+      if (payRes.error) {
+        payMissing = true;
+        history = null;
+        payUnavailable = /manager_pay_rates|schema cache|does not exist|function/i.test(payRes.error.message || '');
+        if (!payUnavailable) payNote = payRes.error.message || 'Pay rates could not be loaded.';
+      } else {
+        let rows = payRes.data;
+        if (typeof rows === 'string') {
+          try { rows = JSON.parse(rows); } catch (e) { rows = []; }
+        }
+        if (!Array.isArray(rows)) rows = [];
+        const current = {};
+        history = [];
+        rows.forEach((row) => {
+          current[row.staff_id] = parseFloat(row.hourly_rate) || 0;
+          (Array.isArray(row.rates) ? row.rates : []).forEach((rate) => {
+            history.push({
+              staff_id: row.staff_id,
+              hourly_rate: rate.hourly_rate,
+              effective_from: rate.effective_from
+            });
+          });
+        });
+        staff = staff.map((person) => ({ ...person, hourly_rate: current[person.id] || 0 }));
+      }
+    }
+  }
+  const includePay = showPay && !payMissing;
   const byStaff = {};
   (staff || []).forEach(s => byStaff[s.id] = { name: s.name, email: s.email, rate: parseFloat(s.hourly_rate) || 0, workerType: s.worker_type || '', clocks: [] });
   (clocks || []).forEach(c => {
@@ -3248,8 +3355,8 @@ async function buildTimesheetModel() {
       const notOut = figures.notOut;
       const soFar = figures.running && date.key === today;
       const hourlyPay = isHourlyWorker(s.workerType);
-      const rate = rateForDay(history, id, date.key, s.rate);
-      const pay = hourlyPay && shown > 0 && rate > 0 ? shown * rate : 0;
+      const rate = includePay ? rateForDay(history, id, date.key, s.rate) : 0;
+      const pay = includePay && hourlyPay && shown > 0 && rate > 0 ? shown * rate : 0;
       if (shown > 0) {
         rowHours += shown;
         rowPay += pay;
@@ -3267,14 +3374,18 @@ async function buildTimesheetModel() {
       let payLabel = '';
       if (!notOut && (shown > 0 || soFar)) {
         hoursLabel = formatHours(shown) + (soFar ? ' so far' : '');
-        if (!hourlyPay) payLabel = s.workerType === 'salaried' ? 'Salaried' : (s.workerType || 'Not set');
-        else if (pay > 0) payLabel = '£' + formatPay(pay) + (soFar ? ' so far' : '');
+        if (includePay) {
+          if (!hourlyPay) payLabel = s.workerType === 'salaried' ? 'Salaried' : (s.workerType || 'Not set');
+          else if (pay > 0) payLabel = '£' + formatPay(pay) + (soFar ? ' so far' : '');
+        }
       }
       days[date.key] = { notOut, soFar, open: figures.open, hoursLabel, payLabel };
     });
-    const totalPayLabel = !isHourlyWorker(s.workerType)
-      ? (s.workerType === 'salaried' ? 'Salaried' : (s.workerType || 'Not set'))
-      : (rowPay > 0 ? '£' + formatPay(rowPay) + (rowSoFar ? ' so far' : '') : '');
+    const totalPayLabel = !includePay
+      ? ''
+      : (!isHourlyWorker(s.workerType)
+        ? (s.workerType === 'salaried' ? 'Salaried' : (s.workerType || 'Not set'))
+        : (rowPay > 0 ? '£' + formatPay(rowPay) + (rowSoFar ? ' so far' : '') : ''));
     return {
       id,
       name: s.name,
@@ -3289,14 +3400,17 @@ async function buildTimesheetModel() {
     rangeLabel: `${formatDate(range.start)} – ${formatDate(range.end)}`,
     dates,
     people,
+    omitPay: !includePay,
+    payUnavailable: payUnavailable,
+    payNote,
     totals: {
       days: Object.fromEntries(dates.map(date => [date.key, {
         hours: dayHours[date.key] > 0 ? formatHours(dayHours[date.key]) : '',
-        pay: dayPay[date.key] > 0 ? '£' + formatPay(dayPay[date.key]) + (daySoFar[date.key] ? ' so far' : '') : '',
+        pay: includePay && dayPay[date.key] > 0 ? '£' + formatPay(dayPay[date.key]) + (daySoFar[date.key] ? ' so far' : '') : '',
         soFar: daySoFar[date.key]
       }])),
       hours: weekHours > 0 ? formatHours(weekHours) + (weekSoFar ? ' so far' : '') : '',
-      pay: weekPay > 0 ? '£' + formatPay(weekPay) + (weekSoFar ? ' so far' : '') : '',
+      pay: includePay && weekPay > 0 ? '£' + formatPay(weekPay) + (weekSoFar ? ' so far' : '') : '',
       soFar: weekSoFar
     }
   };
@@ -3319,52 +3433,65 @@ function timesheetCellPlain(cell) {
 }
 
 async function loadTimesheetSummary() {
-  const summary = document.getElementById('timesheet-summary');
+  const summary = timesheetEl('timesheet-summary');
   if (!summary) return;
   const range = getDateRange();
   if (!range) return;
   const model = await buildTimesheetModel();
   timesheetGrid = model;
   if (!model) {
-    summary.innerHTML = '';
+    summary.innerHTML = timesheetLoadError ? `<p style="color:#dc2626;">${esc(timesheetLoadError)}</p>` : '';
     return;
   }
   if (!model.people.length) {
     summary.innerHTML = '<p>No employees yet.</p>';
     return;
   }
+  const hidePay = !!model.omitPay;
   const th = 'border:1px solid #cbd5e1; padding:0.5rem; background:#4b5563; color:#ffffff; text-align:center; font-weight:650;';
+  let note = 'Click a day to correct a missed clock-in, break or clock-out.';
+  if (!hidePay) note += ' Pay is gross pay for hourly staff only. Salaried staff are shown as hours, not an hourly amount. It excludes employer National Insurance, pension and holiday pay.';
+  if (timesheetActor) note += ' You cannot change your own clock times.';
+  if (model.payUnavailable) note += ' Pay rates stay hidden until the Pay database update has been run.';
+  else if (model.payNote) note += ' ' + model.payNote;
   let html = `<h4>Daily Hours Summary</h4>
-    <p style="color:#64748b; margin-top:0;">Click a day to correct a missed clock-in, break or clock-out. Pay is gross pay for hourly staff only. Salaried staff are shown as hours, not an hourly amount. It excludes employer National Insurance, pension and holiday pay.</p>
+    <p style="color:#64748b; margin-top:0;">${esc(note)}</p>
     <div style="overflow-x:auto; margin-bottom:1rem;"><table style="border-collapse:collapse; width:100%; min-width:760px; background:white;"><thead><tr><th style="${th}">Team Member</th>`;
   model.dates.forEach(date => {
     html += `<th style="${th}">${date.label}</th>`;
   });
-  html += `<th style="${th}">Total</th><th style="${th}">Pay</th><th style="${th}">Actions</th></tr></thead><tbody>`;
+  html += `<th style="${th}">Total</th>`;
+  if (!hidePay) html += `<th style="${th}">Pay</th>`;
+  html += `<th style="${th}">Actions</th></tr></thead><tbody>`;
   model.people.forEach((person, index) => {
     const zebra = index % 2 === 0 ? 'background:#f3f4f6;' : '';
     html += `<tr style="${zebra}"><td style="border:1px solid #e2e8f0; padding:0.5rem; font-weight:600; text-align:left;">${esc(person.name)}</td>`;
+    const locked = timesheetLockedStaff(person.id);
     model.dates.forEach(date => {
       const cell = person.days[date.key];
       const colour = cell.notOut ? 'background:#fef2f2; color:#b91c1c; font-weight:650;' : (cell.soFar ? 'font-style:italic;' : '');
       const hours = cell.notOut ? 'Not out' : (cell.hoursLabel || '');
-      const payLine = !cell.notOut && cell.payLabel ? `<div style="font-size:0.75rem; color:#64748b;">${esc(cell.payLabel)}</div>` : '';
-      html += `<td class="day-cell" data-staff="${person.id}" data-date="${date.key}" data-name="${esc(person.name)}" title="${cell.notOut || cell.open ? 'Not clocked out. Click to add the missing time.' : 'Click to correct times'}" style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; cursor:pointer; ${colour}">${hours}${payLine}</td>`;
+      const payLine = !hidePay && !cell.notOut && cell.payLabel ? `<div style="font-size:0.75rem; color:#64748b;">${esc(cell.payLabel)}</div>` : '';
+      const title = locked
+        ? 'You cannot change your own times'
+        : (cell.notOut || cell.open ? 'Not clocked out. Click to add the missing time.' : 'Click to correct times');
+      const pointer = locked ? 'cursor:default;' : 'cursor:pointer;';
+      html += `<td class="${locked ? '' : 'day-cell'}" data-staff="${person.id}" data-date="${date.key}" data-name="${esc(person.name)}" title="${title}" style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${pointer} ${colour}">${hours}${payLine}</td>`;
     });
     const rowStyle = person.soFar ? 'font-style:italic;' : '';
     html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; font-weight:600; ${rowStyle}">${esc(person.totalHours)}</td>`;
-    html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${rowStyle}">${esc(person.totalPay)}</td>`;
+    if (!hidePay) html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${rowStyle}">${esc(person.totalPay)}</td>`;
     html += `<td style="border:1px solid #e2e8f0; padding:0.25rem; text-align:center;"><button onclick="sendTimesheetToMember('${person.id}','${esc(person.name)}','${esc(person.email)}')" style="font-size:0.8rem;">Send to member</button></td></tr>`;
   });
   html += `<tr style="${model.people.length % 2 === 0 ? 'background:#f3f4f6;' : ''} font-weight:700;"><td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:left;">Total</td>`;
   model.dates.forEach(date => {
     const cell = model.totals.days[date.key];
     const style = cell.soFar ? 'font-style:italic;' : '';
-    const payLine = cell.pay ? `<div style="font-size:0.75rem;">${esc(cell.pay)}</div>` : '';
+    const payLine = !hidePay && cell.pay ? `<div style="font-size:0.75rem;">${esc(cell.pay)}</div>` : '';
     html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${style}">${esc(cell.hours)}${payLine}</td>`;
   });
   html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${model.totals.soFar ? 'font-style:italic;' : ''}">${esc(model.totals.hours)}</td>`;
-  html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${model.totals.soFar ? 'font-style:italic;' : ''}">${esc(model.totals.pay)}</td>`;
+  if (!hidePay) html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${model.totals.soFar ? 'font-style:italic;' : ''}">${esc(model.totals.pay)}</td>`;
   html += '<td style="border:1px solid #e2e8f0; padding:0.5rem;"></td></tr></tbody></table></div>';
   summary.innerHTML = html;
   summary.querySelectorAll('.day-cell').forEach(cell => {
@@ -3406,19 +3533,19 @@ function timesheetExportModel(kind) {
 async function exportTimesheetCsv(kind) {
   if (!timesheetGrid) await buildTimesheetModel().then(model => { timesheetGrid = model; });
   const model = timesheetExportModel(kind);
-  if (!model) return alert('Open Timesheets while signed in as the business first.');
+  if (!model) return alert(timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.');
   if (!model.people.length) return alert('No employees to export.');
-  const staffCopy = kind === 'staff';
+  const includePay = kind !== 'staff' && !model.omitPay;
   const header = ['Employee', ...model.dates.map(date => date.label), 'Total hours'];
-  if (!staffCopy) header.push('Pay');
+  if (includePay) header.push('Pay');
   const lines = [header.map(csvField).join(',')];
   model.people.forEach(person => {
     const row = [person.name, ...model.dates.map(date => timesheetCellPlain(person.days[date.key])), person.totalHours];
-    if (!staffCopy) row.push(person.totalPay);
+    if (includePay) row.push(person.totalPay);
     lines.push(row.map(csvField).join(','));
   });
   const total = ['Total', ...model.dates.map(date => timesheetCellPlain(model.totals.days[date.key])), model.totals.hours];
-  if (!staffCopy) total.push(model.totals.pay);
+  if (includePay) total.push(model.totals.pay);
   lines.push(total.map(csvField).join(','));
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
@@ -3576,7 +3703,7 @@ function buildTimesheetPdf(model) {
 async function exportTimesheetPdf(kind) {
   if (!timesheetGrid) timesheetGrid = await buildTimesheetModel();
   const model = timesheetExportModel(kind);
-  if (!model) return alert('Open Timesheets while signed in as the business first.');
+  if (!model) return alert(timesheetActor ? (timesheetLoadError || 'Open Timesheets first.') : 'Open Timesheets while signed in as the business first.');
   if (!model.people.length) return alert('No employees to export.');
   const pdf = buildTimesheetPdf(model);
   const blob = new Blob([pdf], { type: 'application/pdf' });
@@ -3612,6 +3739,9 @@ function openExportMenu(button, which) {
         ['PDF for you', 'Includes pay', 'pdf', 'owner'],
         ['CSV for you', 'Includes pay', 'csv', 'owner']
       ];
+  if (which === 'timesheets' && timesheetPayHidden()) {
+    rows.splice(0, rows.length, ...rows.filter((row) => row[3] === 'staff'));
+  }
   const menu = document.createElement('div');
   menu.id = 'export-menu';
   menu.dataset.which = which;
@@ -3683,6 +3813,7 @@ function confirmPayExport() {
 }
 
 async function runExport(which, format, kind) {
+  if (which === 'timesheets' && kind !== 'staff' && timesheetPayHidden()) return;
   if (kind !== 'staff') {
     const ok = await confirmPayExport();
     if (!ok) return;
@@ -3764,6 +3895,12 @@ const CLOCK_LABELS = { in: 'Clock in', break_start: 'Break start', break_end: 'B
 let dayEdit = null;
 
 async function openDayEditor(staffId, date, name) {
+  if (timesheetLockedStaff(staffId)) {
+    alert('You cannot change your own clock times.');
+    return;
+  }
+  const ownerId = timesheetBusinessId();
+  if (!ownerId) return;
   const start = parseLocalDate(date);
   start.setHours(0, 0, 0, 0);
   const end = parseLocalDate(date);
@@ -3771,7 +3908,7 @@ async function openDayEditor(staffId, date, name) {
   const { data, error } = await db.from('clocks')
     .select('*')
     .eq('staff_id', staffId)
-    .eq('owner_id', currentUser.id)
+    .eq('owner_id', ownerId)
     .gte('timestamp', start.toISOString())
     .lte('timestamp', end.toISOString())
     .order('timestamp');
@@ -3881,6 +4018,13 @@ async function writeClock(op, payload, id) {
 }
 
 async function saveDayEditor() {
+  if (!dayEdit) return;
+  if (timesheetLockedStaff(dayEdit.staffId)) {
+    alert('You cannot change your own clock times.');
+    return;
+  }
+  const ownerId = timesheetBusinessId();
+  if (!ownerId) return;
   const active = dayEdit.rows.filter(r => !r.deleted);
   if (active.some(r => !/^\d{2}:\d{2}$/.test(r.time))) return alert('Enter a time for every row.');
   const seen = new Set();
@@ -3900,7 +4044,7 @@ async function saveDayEditor() {
     }
     if (row.isNew) {
       const res = await writeClock('insert', {
-        owner_id: currentUser.id,
+        owner_id: ownerId,
         staff_id: dayEdit.staffId,
         type: row.type,
         timestamp: clockStamp(dayEdit.date, row.time),
@@ -3942,7 +4086,7 @@ window.sendTimesheetToMember = sendTimesheetToMember;
 
 window.setRange = (r) => {
   selectedRange = r;
-  const custom = document.getElementById('custom-range');
+  const custom = timesheetEl('custom-range');
   if (custom) custom.style.display = r === 'custom' ? 'block' : 'none';
   updateRangeDisplay();
   loadTimesheetSummary();

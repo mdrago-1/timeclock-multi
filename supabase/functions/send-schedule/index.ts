@@ -111,6 +111,39 @@ function shiftHtml(name, startDate, endDate, shifts) {
   </div>`;
 }
 
+function shiftText(name, startDate, endDate, shifts) {
+  const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const weekStart = parseDay(startDate);
+  let totalHours = 0;
+  const lines = [
+    "Your Shifts",
+    name,
+    `${formatLong(weekStart)} – ${formatLong(parseDay(endDate))}`,
+    "",
+  ];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(weekStart);
+    d.setUTCDate(weekStart.getUTCDate() + i);
+    const dateStr = dayKey(d);
+    const dayShifts = (shifts || []).filter((s) => s.date === dateStr && (s.start_time || s.end_time));
+    const hrs = dayShifts.reduce((sum, s) => sum + hoursBetween(s.start_time, s.end_time), 0);
+    totalHours += hrs;
+    const when = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    if (!dayShifts.length) {
+      lines.push(`${days[i]} ${when}: Off`);
+    } else {
+      dayShifts.forEach((s) => {
+        lines.push(`${days[i]} ${when}: ${s.start_time || ""} – ${s.end_time || ""} (${hrs.toFixed(1)} hrs)`);
+      });
+    }
+  }
+  lines.push("");
+  lines.push(`Total: ${totalHours.toFixed(1)} hrs`);
+  lines.push("");
+  lines.push("Sent from Time Rogue");
+  return lines.join("\n");
+}
+
 function londonDate(value) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/London",
@@ -164,6 +197,44 @@ function timesheetHtml(startIso, endIso, clocks) {
   </div>`;
 }
 
+function timesheetText(startIso, endIso, clocks) {
+  const sorted = [...(clocks || [])].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const shifts = [];
+  let current = null;
+  sorted.forEach((entry) => {
+    if (entry.type === "in") {
+      current = { events: [entry], start: new Date(entry.timestamp) };
+      shifts.push(current);
+      return;
+    }
+    if (!current) return;
+    current.events.push(entry);
+    if (entry.type === "out") current = null;
+  });
+  const byDate = {};
+  shifts.forEach((shift) => {
+    if (!shift.events.some((entry) => entry.type === "out")) return;
+    const date = londonDate(shift.start);
+    if (!byDate[date]) byDate[date] = [];
+    byDate[date].push(...shift.events);
+  });
+  const startLabel = new Date(startIso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London" });
+  const endLabel = new Date(endIso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London" });
+  const lines = ["Your Hours", `${startLabel} – ${endLabel}`, ""];
+  let total = 0;
+  Object.keys(byDate).sort().forEach((date) => {
+    const hrs = Math.round(calculateHours(byDate[date]) * 10) / 10;
+    total += hrs;
+    const label = new Date(date + "T12:00:00Z").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short", timeZone: "UTC" });
+    lines.push(`${label}: ${hrs.toFixed(1)} hrs`);
+  });
+  lines.push("");
+  lines.push(`Total: ${total.toFixed(1)} hrs`);
+  lines.push("");
+  lines.push("Sent from Time Rogue");
+  return lines.join("\n");
+}
+
 async function callerUser(req) {
   const userClient = createClient(SUPABASE_URL, ANON_KEY, {
     global: { headers: { Authorization: req.headers.get("Authorization") || "" } },
@@ -199,14 +270,16 @@ async function portalLink(email) {
   return { otp: recovery.data.properties.email_otp, kind: "recovery" };
 }
 
-async function sendResend(to, subject, html) {
+async function sendResend(to, subject, html, text) {
+  const payload = { from: FROM_EMAIL, to: [to], subject, html };
+  if (text) payload.text = text;
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${RESEND_API_KEY}`,
     },
-    body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html }),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (!res.ok) {
@@ -247,16 +320,40 @@ Deno.serve(async (req) => {
       const shop = profile?.shop_name || "a business";
       const who = row.name || "there";
       const html = `
-        <div style="font-family:Inter,system-ui,sans-serif;color:#0f172a;max-width:480px;">
-          <h2 style="margin:0 0 0.5rem;">You're invited to Time Rogue</h2>
-          <p>Hello ${escapeHtml(who)},</p>
-          <p>You have been invited to help run <strong>${escapeHtml(shop)}</strong>.</p>
-          <p>This invite does not include pay, bank details, or starter-form files.</p>
-          <p><a href="https://timerogue.app" style="display:inline-block;background:#0f172a;color:white;text-decoration:none;padding:0.7rem 1rem;border-radius:8px;">Open Time Rogue</a></p>
-          <p>Log in with <strong>${escapeHtml(row.email)}</strong> using Business login, then accept the invite.</p>
-          <p style="color:#64748b;font-size:0.9rem;">If you do not have an account yet, choose Start free and use this same email. Confirm that email, log in, and accept. Do not create a separate business.</p>
+        <div style="font-family:Inter,system-ui,sans-serif;color:#0f172a;max-width:560px;font-size:16px;line-height:1.5;">
+          <h1 style="font-size:22px;line-height:1.3;margin:0 0 16px;">You're invited to help run ${escapeHtml(shop)}</h1>
+          <p style="font-size:16px;line-height:1.5;margin:0 0 16px;">Hello ${escapeHtml(who)},</p>
+          <p style="font-size:16px;line-height:1.5;margin:0 0 16px;"><strong>Don't create a separate business. Use the invite instead.</strong></p>
+          <p style="font-size:16px;line-height:1.5;margin:0 0 16px;">You have been invited to help run <strong>${escapeHtml(shop)}</strong>.</p>
+          <ol style="font-size:16px;line-height:1.5;margin:0 0 16px;padding-left:24px;">
+            <li style="font-size:16px;line-height:1.5;margin:0 0 10px;">Open Time Rogue with the button below.</li>
+            <li style="font-size:16px;line-height:1.5;margin:0 0 10px;">Choose Business login.</li>
+            <li style="font-size:16px;line-height:1.5;margin:0 0 10px;">If you already have a Time Rogue login with this email, log in. If not, choose Start free and sign up with this exact email: <strong>${escapeHtml(row.email)}</strong>.</li>
+            <li style="font-size:16px;line-height:1.5;margin:0 0 10px;">Confirm your email from the message Time Rogue sends you.</li>
+            <li style="font-size:16px;line-height:1.5;margin:0 0 10px;">Log in again and press Accept invite.</li>
+          </ol>
+          <p style="font-size:16px;line-height:1.5;margin:0 0 16px;"><a href="https://timerogue.app" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;padding:12px 16px;border-radius:8px;font-size:16px;line-height:1.5;">Open Time Rogue</a></p>
+          <p style="font-size:16px;line-height:1.5;margin:0;">If you can't find this email, check junk or spam.</p>
         </div>`;
-      return json(req, await sendResend(row.email, `You're invited to help run ${shop}`, html));
+      const text = [
+        `You're invited to help run ${shop}`,
+        "",
+        `Hello ${who},`,
+        "",
+        "Don't create a separate business. Use the invite instead.",
+        "",
+        `You have been invited to help run ${shop}.`,
+        "",
+        "1. Open Time Rogue with the button below.",
+        "https://timerogue.app",
+        "2. Choose Business login.",
+        `3. If you already have a Time Rogue login with this email, log in. If not, choose Start free and sign up with this exact email: ${row.email}.`,
+        "4. Confirm your email from the message Time Rogue sends you.",
+        "5. Log in again and press Accept invite.",
+        "",
+        "If you can't find this email, check junk or spam.",
+      ].join("\n");
+      return json(req, await sendResend(row.email, `You're invited to help run ${shop}`, html, text));
     }
 
     const staffId = body.staff_id;
@@ -305,7 +402,23 @@ Deno.serve(async (req) => {
           <p><a href="${setupUrl}" style="display:inline-block;background:#0f172a;color:white;text-decoration:none;padding:0.7rem 1rem;border-radius:8px;">Set portal password</a></p>
           <p style="color:#64748b;font-size:0.85rem;">Enter that code, choose a password, then log in to the member portal. If it has expired, ask your manager to send the invite again.</p>
         </div>`;
-      return json(req, await sendResend(staff.email, "Your Time Rogue employee portal", inviteHtml));
+      const inviteText = [
+        "Your Time Rogue employee portal",
+        "",
+        `Hello ${staff.name},`,
+        "",
+        `Your agreed start date is ${startLabel}.`,
+        `Your agreed pay rate is £${rate} per hour.`,
+        `Your clock-in code is ${staff.pin || "not set"}.`,
+        "This code is not encrypted. Your manager can see it. You can change it in the employee portal.",
+        `Your portal setup code is ${setup.otp}.`,
+        "This setup code expires in 24 hours. Your clock-in code does not expire.",
+        "",
+        `Set portal password: ${setupUrl}`,
+        "",
+        "Enter that code, choose a password, then log in to the member portal. If it has expired, ask your manager to send the invite again.",
+      ].join("\n");
+      return json(req, await sendResend(staff.email, "Your Time Rogue employee portal", inviteHtml, inviteText));
     }
 
     if (body.action === "shifts") {
@@ -320,7 +433,8 @@ Deno.serve(async (req) => {
         .order("date");
       if (error) throw error;
       const html = shiftHtml(staff.name, body.start_date, body.end_date, schedules || []);
-      return json(req, await sendResend(staff.email, `Your shifts – ${formatLong(parseDay(body.start_date))}`, html));
+      const text = shiftText(staff.name, body.start_date, body.end_date, schedules || []);
+      return json(req, await sendResend(staff.email, `Your shifts – ${formatLong(parseDay(body.start_date))}`, html, text));
     }
 
     if (body.action === "timesheet") {
@@ -335,7 +449,8 @@ Deno.serve(async (req) => {
         .order("timestamp");
       if (error) throw error;
       const html = timesheetHtml(body.start_iso, body.end_iso, clocks || []);
-      return json(req, await sendResend(staff.email, "Your hours", html));
+      const text = timesheetText(body.start_iso, body.end_iso, clocks || []);
+      return json(req, await sendResend(staff.email, "Your hours", html, text));
     }
 
     return json(req, { error: "Unknown action" }, 400);
