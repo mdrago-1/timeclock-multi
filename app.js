@@ -1836,13 +1836,8 @@ async function showActions() {
     });
     if (data) last = { type: data };
   } else {
-    const { data } = await db.from('clocks')
-      .select('type')
-      .eq('staff_id', currentStaff.id)
-      .order('timestamp', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    last = data;
+    showStatus('Refresh the page and open the shop keypad again.', 'error');
+    return;
   }
   const buttons = document.getElementById('action-buttons');
   buttons.innerHTML = '';
@@ -2140,6 +2135,28 @@ async function signedDocumentUrl(value) {
   const path = documentStoragePath(value);
   if (!path) return '';
   const { data } = await db.storage.from('documents').createSignedUrl(path, 60 * 60);
+  return data?.signedUrl || '';
+}
+
+function staffPhotoPath(value) {
+  if (!value) return '';
+  const raw = String(value).split('?')[0];
+  const markers = ['/object/public/photos/', '/object/sign/photos/', '/object/authenticated/photos/'];
+  for (const marker of markers) {
+    const at = raw.indexOf(marker);
+    if (at >= 0) {
+      const path = raw.slice(at + marker.length);
+      try { return decodeURIComponent(path); } catch (err) { return path; }
+    }
+  }
+  if (/^https?:\/\//i.test(raw)) return '';
+  return raw.replace(/^\/+/, '');
+}
+
+async function staffPhotoSrc(value) {
+  const path = staffPhotoPath(value);
+  if (!path) return '';
+  const { data } = await db.storage.from('photos').createSignedUrl(path, 60 * 60);
   return data?.signedUrl || '';
 }
 
@@ -2615,10 +2632,14 @@ async function loadStaff() {
     document.getElementById('add-staff').style.display = 'none';
     document.getElementById('show-add-staff').style.display = 'inline-block';
   };
+  const photoSrc = {};
+  await Promise.all((staff || []).map(async (person) => {
+    photoSrc[person.id] = await staffPhotoSrc(person.photo_url);
+  }));
   const list = document.getElementById('staff-list');
   list.innerHTML = staff?.map(s => `
     <div class="staff-item" onclick="openEmployeeProfile('${s.id}')" style="cursor:pointer;">
-      ${s.photo_url ? `<img src="${s.photo_url}" style="width:40px;height:40px;border-radius:50%;object-fit:cover;margin-right:0.5rem;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;margin-right:0.5rem;"></div>'}
+      ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;margin-right:0.5rem;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;margin-right:0.5rem;"></div>'}
       <span>${s.name}</span>
       ${s.starter_form_completed ? '<span style="color:#16a34a; font-size:0.8rem; margin-left:0.5rem;">Form done</span>' : ''}
       <button onclick="event.stopPropagation(); archiveStaff('${s.id}')">Archive</button>
@@ -2782,9 +2803,11 @@ async function openEmployeeProfile(staffId) {
     docsHtml = items.join('');
   }
 
+  const photoSrc = await staffPhotoSrc(staff.photo_url);
   tab.innerHTML = `
     <button onclick="loadStaff()" style="margin-bottom:1rem;">← Back to list</button>
     <h2 style="text-align:left; margin:0 0 1.5rem;">${staff.name}</h2>
+    ${photoSrc ? `<img src="${esc(photoSrc)}" alt="" style="width:72px;height:72px;border-radius:50%;object-fit:cover;margin-bottom:1rem;">` : ''}
     ${staff.starter_form_completed ? '<p style="color:#16a34a;">Starter form completed</p>' : '<p style="color:#d97706;">Starter form not yet submitted</p>'}
     ${staff.statutory_received ? '<p style="color:#16a34a;">Statutory documents received</p>' : '<p style="color:#94a3b8;">Statutory documents not yet sent</p>'}
     <label style="display:block; margin:0.75rem 0;">Worker type
@@ -2928,10 +2951,7 @@ async function saveProfile(e, staffId) {
   if (photoFile) {
     const path = `${currentUser.id}/${staffId}/photo-${Date.now()}`;
     const { error: upErr } = await db.storage.from('photos').upload(path, photoFile);
-    if (!upErr) {
-      const { data } = db.storage.from('photos').getPublicUrl(path);
-      updates.photo_url = data.publicUrl;
-    }
+    if (!upErr) updates.photo_url = path;
   }
   const holidayUpdate = {};
   if (Object.prototype.hasOwnProperty.call(updates, 'holiday_opening_days')) {

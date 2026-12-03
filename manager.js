@@ -191,10 +191,17 @@ async function renderManagerEmployees() {
     list.innerHTML = '<p style="color:#64748b;">No employees yet.</p>';
     return;
   }
+  const photoSrc = {};
+  await Promise.all(managerStaff.map(async (person) => {
+    photoSrc[person.id] = typeof staffPhotoSrc === 'function' ? await staffPhotoSrc(person.photo_url) : '';
+  }));
   list.innerHTML = managerStaff.map((s) => `
-    <div style="border-bottom:1px solid #e2e8f0; padding:0.75rem 0;">
+    <div style="border-bottom:1px solid #e2e8f0; padding:0.75rem 0; display:flex; align-items:center; gap:0.6rem;">
+      ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;"></div>'}
+      <div>
       <button type="button" data-edit-staff="${esc(s.id)}" style="background:transparent; color:#0f172a; border:none; padding:0; font-weight:700;">${esc(s.name)}</button>
       <div style="color:#64748b; font-size:0.85rem;">${esc(s.worker_type || 'Pay type not set')}${s.email ? ' · ' + esc(s.email) : ''}${managerSelf(s.id) ? ' · this is you' : ''}</div>
+      </div>
     </div>
   `).join('') + '<div id="manager-staff-edit" style="margin-top:1rem;"></div>';
   list.querySelectorAll('[data-edit-staff]').forEach((btn) => {
@@ -218,14 +225,16 @@ async function addManagerStaff(e) {
   await renderManagerEmployees();
 }
 
-function editManagerStaff(id) {
+async function editManagerStaff(id) {
   const s = managerStaff.find((row) => String(row.id) === String(id));
   const box = document.getElementById('manager-staff-edit');
   if (!s || !box) return;
   const self = managerSelf(s.id);
   const dob = s.dob ? String(s.dob).slice(0, 10) : '';
+  const photo = typeof staffPhotoSrc === 'function' ? await staffPhotoSrc(s.photo_url) : '';
   box.innerHTML = `
     <h4 style="margin-bottom:0.5rem;">${esc(s.name)}</h4>
+    ${photo ? `<img src="${esc(photo)}" alt="" style="width:72px;height:72px;border-radius:50%;object-fit:cover;margin-bottom:0.75rem;">` : ''}
     <form id="manager-edit-form" style="display:flex; flex-direction:column; gap:0.5rem; max-width:420px;">
       <label>Name<br><input id="mgr-name" value="${esc(s.name || '')}" required style="width:100%;"></label>
       <label>PIN<br><input id="mgr-pin" value="${esc(s.pin || '')}" maxlength="4" required style="width:100%;"></label>
@@ -266,8 +275,7 @@ async function saveManagerStaff(e, id) {
     const path = `${ownerId}/${id}/photo-${Date.now()}`;
     const up = await db.storage.from('photos').upload(path, photo);
     if (up.error) return alert(up.error.message || 'Could not store the photo');
-    const url = db.storage.from('photos').getPublicUrl(path);
-    changes.photo_url = url.data.publicUrl;
+    changes.photo_url = path;
   }
   const { error } = await db.rpc('manager_update_staff', { p_staff_id: id, p_changes: changes });
   if (error) return alert(error.message || 'Could not save');
