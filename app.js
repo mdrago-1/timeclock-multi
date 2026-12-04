@@ -2134,15 +2134,8 @@ async function updateShopLogo() {
   }
   const ownerId = window._keypadOwnerId || currentUser?.id;
   if (!ownerId) return;
-  let logoUrl = null;
-  if (window._keypadOwnerId) {
-    const { data } = await db.rpc('keypad_logo', { p_owner_id: window._keypadOwnerId });
-    logoUrl = data;
-  } else {
-    const { data: profile } = await db.from('profiles').select('logo_url').eq('id', ownerId).single();
-    logoUrl = profile?.logo_url;
-  }
-  paintShopLogo(logoUrl);
+  const { data, error } = await db.rpc('keypad_logo', { p_owner_id: ownerId });
+  paintShopLogo(error ? null : (data || null));
 }
 
 function paintShopLogo(logoUrl) {
@@ -3581,7 +3574,7 @@ async function buildTimesheetModel() {
       .lte('timestamp', fetchEnd.toISOString())
       .order('timestamp');
     clocks = clockRes.data;
-    const staffRes = await db.from('staff').select('id, name, email, hourly_rate, worker_type').eq('owner_id', currentUser.id).order('name');
+    const staffRes = await db.from('staff').select('id, name, email, hourly_rate, worker_type, archived').eq('owner_id', currentUser.id).order('name');
     staff = staffRes.data;
     const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
     history = rateQuery.error ? null : (rateQuery.data || []);
@@ -3634,7 +3627,7 @@ async function buildTimesheetModel() {
   }
   const includePay = showPay && !payMissing;
   const byStaff = {};
-  (staff || []).forEach(s => byStaff[s.id] = { name: s.name, email: s.email, rate: parseFloat(s.hourly_rate) || 0, workerType: s.worker_type || '', clocks: [] });
+  (staff || []).forEach(s => byStaff[s.id] = { name: s.name, email: s.email, rate: parseFloat(s.hourly_rate) || 0, workerType: s.worker_type || '', archived: s.archived === true, clocks: [] });
   (clocks || []).forEach(c => {
     if (!byStaff[c.staff_id]) return;
     byStaff[c.staff_id].clocks.push(c);
@@ -3646,6 +3639,10 @@ async function buildTimesheetModel() {
       label: d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
     });
   }
+  // staff.archived has no date, so this cannot tell which weeks they were still
+  // employed. Show an archived employee only when a clock falls on a visible
+  // day in this range. A clock that is only in the 36-hour fetch window does not count.
+  const visibleDays = new Set(dates.map(date => date.key));
   const dayHours = {};
   const dayPay = {};
   const daySoFar = {};
@@ -3653,7 +3650,10 @@ async function buildTimesheetModel() {
   let weekHours = 0;
   let weekPay = 0;
   let weekSoFar = false;
-  const people = Object.entries(byStaff).map(([id, s]) => {
+  const people = Object.entries(byStaff).filter(([, s]) => {
+    if (!s.archived) return true;
+    return s.clocks.some(clock => visibleDays.has(toDateString(new Date(clock.timestamp))));
+  }).map(([id, s]) => {
     let rowHours = 0;
     let rowPay = 0;
     let rowSoFar = false;
@@ -4925,13 +4925,13 @@ async function sendShiftsToMember(staffId, button) {
 window.sendShiftsToMember = sendShiftsToMember;
 
 async function sendToAllTeam() {
-  const { data: staff } = await db.from('staff').select('id, email').eq('owner_id', currentUser.id);
+  const { data: staff } = await db.from('staff').select('id, email, archived').eq('owner_id', currentUser.id);
   const week = getWeekRange(currentWeekOffset);
   const startDate = toDateString(week.start);
   const endDate = toDateString(week.end);
   let sent = 0;
   for (const s of staff || []) {
-    if (!s.email) continue;
+    if (!s.email || s.archived === true) continue;
     try {
       await sendEmail({ action: 'shifts', staff_id: s.id, start_date: startDate, end_date: endDate });
       sent++;
