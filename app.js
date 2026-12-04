@@ -2233,16 +2233,219 @@ function weekdayCount(windowStart, windowEndExclusive, periodStart, periodEnd) {
 }
 
 const HOLIDAY_OPENING_HELP = 'Opening balance (days): extra days added to this employee\'s holiday for the current holiday year, for example missed sign-ins or days carried over. It is added to what they have earned so far. Holiday already taken is still taken off. Hours worked before they started signing in: multiply the hours by 0.1207, divide by 8, and enter the days.';
-const HOLIDAY_BOOK_LINE = 'Left to book = earned so far + opening balance - holiday taken - holiday booked for later this holiday year. Holiday owed is the same without taking off booked days still to come, shown in days and as a £ estimate.';
+const HOLIDAY_LEFT_TIP = 'Left to book = earned so far + opening balance - holiday taken - holiday booked for later this holiday year.';
+const HOLIDAY_OWED_DAYS_TIP = 'Holiday owed is the same without taking off booked days still to come, shown in days and as a £ estimate (excludes employer NI and pension).';
 const HOLIDAY_PAY_NOTE = 'Holiday owed (£) is an estimate: days owed x hourly rate x average hours in a working day (from the last 12 weeks of clocks, or 8 hours if there is no history). It excludes employer National Insurance and pension.';
+const HOLIDAY_ACCRUED_TIP = 'Days earned this holiday year, plus any opening balance. Hourly staff earn 12.07% of hours worked, counting 8 hours as one day. Salaried staff earn a share of the year\'s entitlement (5.6 × days worked per week, capped at 28). The figure in the cell is the total; the note underneath shows earned + opening.';
+const HOLIDAY_BOOKED_TIP = 'Weekdays booked for later in this holiday year that have not been taken yet. These come off Left to book, but they still count in Holiday owed.';
+const HOLIDAY_TAKEN_TIP = 'Weekdays of booked holiday in this holiday year that have already passed.';
 
-function holidayOpeningHelp() {
-  return HOLIDAY_OPENING_HELP;
+let infoTipPop = null;
+let infoTipOpenBtn = null;
+let infoTipPinned = false;
+let infoTipHideTimer = null;
+let infoTipsBound = false;
+
+function infoTip(label, text) {
+  return `<span class="info-tip"><button type="button" class="info-tip-btn" aria-label="${esc('About ' + label)}" aria-expanded="false" data-info-tip="${esc(text)}">i</button></span>`;
 }
 
-function holidayScreenNotes() {
-  return `<p style="color:#64748b; font-size:0.9rem; max-width:760px;">${esc(HOLIDAY_OPENING_HELP)}</p>
-    <p style="color:#64748b; font-size:0.9rem; max-width:760px;">${esc(HOLIDAY_BOOK_LINE)}</p>`;
+function ensureInfoTipPop() {
+  if (infoTipPop) return infoTipPop;
+  infoTipPop = document.createElement('div');
+  infoTipPop.id = 'info-tip-pop';
+  infoTipPop.className = 'info-tip-pop';
+  infoTipPop.setAttribute('role', 'tooltip');
+  infoTipPop.hidden = true;
+  infoTipPop.addEventListener('pointerenter', () => clearTimeout(infoTipHideTimer));
+  infoTipPop.addEventListener('pointerleave', (event) => {
+    if (event.pointerType && event.pointerType !== 'mouse') return;
+    if (event.relatedTarget && infoTipOpenBtn && (event.relatedTarget === infoTipOpenBtn || infoTipOpenBtn.contains(event.relatedTarget))) return;
+    scheduleInfoTipHide();
+  });
+  infoTipPop.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  document.body.appendChild(infoTipPop);
+  return infoTipPop;
+}
+
+function placeInfoTip() {
+  if (!infoTipPop || !infoTipOpenBtn) return;
+  const rect = infoTipOpenBtn.getBoundingClientRect();
+  const margin = 8;
+  infoTipPop.style.maxWidth = Math.min(280, window.innerWidth - margin * 2) + 'px';
+  infoTipPop.style.visibility = 'hidden';
+  infoTipPop.hidden = false;
+  const pop = infoTipPop.getBoundingClientRect();
+  let left = rect.left;
+  let top = rect.bottom + 6;
+  if (left + pop.width > window.innerWidth - margin) left = window.innerWidth - margin - pop.width;
+  if (left < margin) left = margin;
+  if (top + pop.height > window.innerHeight - margin) top = rect.top - pop.height - 6;
+  if (top < margin) top = margin;
+  infoTipPop.style.left = left + 'px';
+  infoTipPop.style.top = top + 'px';
+  infoTipPop.style.visibility = 'visible';
+}
+
+function closeInfoTip() {
+  clearTimeout(infoTipHideTimer);
+  if (infoTipOpenBtn) {
+    infoTipOpenBtn.setAttribute('aria-expanded', 'false');
+    infoTipOpenBtn.removeAttribute('aria-describedby');
+  }
+  infoTipOpenBtn = null;
+  infoTipPinned = false;
+  if (infoTipPop) infoTipPop.hidden = true;
+}
+
+function scheduleInfoTipHide() {
+  clearTimeout(infoTipHideTimer);
+  infoTipHideTimer = setTimeout(() => {
+    if (infoTipPop && infoTipPop.matches(':hover')) return;
+    if (infoTipOpenBtn && infoTipOpenBtn.matches(':hover')) return;
+    closeInfoTip();
+  }, 180);
+}
+
+function openInfoTip(btn, pin) {
+  clearTimeout(infoTipHideTimer);
+  const pop = ensureInfoTipPop();
+  if (infoTipOpenBtn && infoTipOpenBtn !== btn) {
+    infoTipOpenBtn.setAttribute('aria-expanded', 'false');
+    infoTipOpenBtn.removeAttribute('aria-describedby');
+  }
+  infoTipOpenBtn = btn;
+  infoTipPinned = !!pin;
+  pop.textContent = btn.getAttribute('data-info-tip') || '';
+  btn.setAttribute('aria-expanded', 'true');
+  btn.setAttribute('aria-describedby', 'info-tip-pop');
+  placeInfoTip();
+}
+
+function bindInfoTips(root) {
+  if (!root) return;
+  ensureInfoTipPop();
+  if (infoTipOpenBtn && !infoTipOpenBtn.isConnected) closeInfoTip();
+  let skipTipClick = false;
+  root.querySelectorAll('[data-info-tip]').forEach((btn) => {
+    if (btn.dataset.infoBound) return;
+    btn.dataset.infoBound = '1';
+    let downX = 0;
+    let downY = 0;
+    btn.addEventListener('pointerdown', (event) => {
+      event.stopPropagation();
+      downX = event.clientX;
+      downY = event.clientY;
+    });
+    btn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (skipTipClick) { skipTipClick = false; return; }
+      if (Math.abs(event.clientX - downX) > 8 || Math.abs(event.clientY - downY) > 8) return;
+      const shown = infoTipOpenBtn === btn && infoTipPop && !infoTipPop.hidden;
+      if (shown && infoTipPinned) closeInfoTip();
+      else openInfoTip(btn, true);
+    });
+    btn.addEventListener('pointerenter', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse') return;
+      openInfoTip(btn, false);
+    });
+    btn.addEventListener('pointerleave', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse') return;
+      if (event.relatedTarget && infoTipPop && infoTipPop.contains(event.relatedTarget)) return;
+      scheduleInfoTipHide();
+    });
+    btn.addEventListener('focus', () => {
+      if (infoTipPinned && infoTipOpenBtn === btn) return;
+      openInfoTip(btn, false);
+    });
+    btn.addEventListener('blur', () => scheduleInfoTipHide());
+    btn.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        closeInfoTip();
+        return;
+      }
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      skipTipClick = true;
+      setTimeout(() => { skipTipClick = false; }, 0);
+      const shown = infoTipOpenBtn === btn && infoTipPop && !infoTipPop.hidden;
+      if (shown) closeInfoTip();
+      else openInfoTip(btn, true);
+    });
+  });
+  if (infoTipsBound) return;
+  infoTipsBound = true;
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeInfoTip();
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!infoTipOpenBtn) return;
+    const target = event.target;
+    if (target && target.closest && (target.closest('.info-tip-btn') || target.closest('.info-tip-pop'))) return;
+    closeInfoTip();
+  });
+  window.addEventListener('scroll', () => closeInfoTip(), true);
+}
+
+function bindHolidayRows(root, open, panelId) {
+  if (!root || typeof open !== 'function') return;
+  root.querySelectorAll('tr.holiday-staff-row').forEach((row) => {
+    const id = row.getAttribute('data-staff');
+    let downX = 0;
+    let downY = 0;
+    let dragged = false;
+    let fromKey = false;
+    row.addEventListener('pointerdown', (event) => {
+      downX = event.clientX;
+      downY = event.clientY;
+      dragged = false;
+    });
+    row.addEventListener('pointermove', (event) => {
+      if (Math.abs(event.clientX - downX) > 8 || Math.abs(event.clientY - downY) > 8) dragged = true;
+    });
+    const go = () => {
+      const result = open(id);
+      const scroll = () => {
+        const panel = document.getElementById(panelId);
+        if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      if (result && typeof result.then === 'function') result.then(scroll, scroll);
+      else scroll();
+    };
+    row.addEventListener('click', (event) => {
+      if (fromKey) { fromKey = false; return; }
+      if (dragged) return;
+      if (event.target.closest('button, a, input, select, textarea, .info-tip, .info-tip-pop')) return;
+      go();
+    });
+    row.addEventListener('keydown', (event) => {
+      if (event.target !== row) return;
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      fromKey = true;
+      setTimeout(() => { fromKey = false; }, 0);
+      go();
+    });
+  });
+}
+
+function holidayHeaderCell(label) {
+  const tips = {
+    'Accrued (days)': HOLIDAY_ACCRUED_TIP,
+    'Taken (days)': HOLIDAY_TAKEN_TIP,
+    'Booked (not yet taken)': HOLIDAY_BOOKED_TIP,
+    'Left to book': HOLIDAY_LEFT_TIP,
+    'Holiday owed (days)': HOLIDAY_OWED_DAYS_TIP,
+    'Holiday owed (£)': HOLIDAY_PAY_NOTE
+  };
+  const tip = tips[label];
+  if (!tip) return esc(label);
+  return `<span class="info-head">${esc(label)}${infoTip(label, tip)}</span>`;
 }
 
 function londonParts(date) {
@@ -2486,7 +2689,7 @@ function holidayFiguresBlock(entries) {
       owedPaySum += balance.owedPay;
       anyPay = true;
     }
-    body += `<tr>
+    body += `<tr${entry.staffId ? ` class="holiday-staff-row" tabindex="0" data-staff="${esc(entry.staffId)}" aria-label="${esc('Holiday details for ' + entry.name)}"` : ''}>
       <td style="padding:0.5rem; text-align:left; border-bottom:1px solid #f1f5f9;">${esc(entry.name)}</td>
       <td style="${td}">${esc(balance.typeLabel)}</td>
       <td style="${td}">${formatHolidayDays(balance.hours)}</td>
@@ -2496,7 +2699,6 @@ function holidayFiguresBlock(entries) {
       <td style="${td} ${red}">${formatHolidayDays(balance.remaining)}</td>
       <td style="${td}">${formatHolidayDays(balance.owedDays)}</td>
       <td style="${td}">${esc(money)}</td>
-      <td style="padding:0.5rem; text-align:right; border-bottom:1px solid #f1f5f9;">${entry.detailsHtml || ''}</td>
     </tr>`;
     csv.push([
       entry.name,
@@ -2519,23 +2721,26 @@ function holidayFiguresBlock(entries) {
       <td></td><td></td><td></td><td></td><td></td><td></td>
       <td style="${td}">${formatHolidayDays(owedDaysSum)}</td>
       <td style="${td}">${esc(payTotal)}</td>
-      <td></td>
     </tr>`;
     csv.push(['Total', '', '', '', '', '', '', formatHolidayDays(owedDaysSum), payTotal]);
   } else {
-    body = '<tr><td colspan="10" style="padding:0.5rem; color:#64748b;">No employees.</td></tr>';
+    body = '<tr><td colspan="9" style="padding:0.5rem; color:#64748b;">No employees.</td></tr>';
   }
   holidayCsvModel = csv;
   return `
     <div style="margin:0.75rem 0;"><button type="button" onclick="exportHolidayCsv()">Export CSV</button></div>
     <div style="overflow-x:auto;"><table style="width:100%; min-width:980px; border-collapse:collapse; background:white;">
       <thead><tr style="background:#f8fafc;">
-        ${headers.map((label, index) => `<th style="${th} ${index === 0 ? 'text-align:left;' : ''}">${esc(label)}</th>`).join('')}
-        <th style="${th}"></th>
+        ${headers.map((label, index) => {
+          const inner = holidayHeaderCell(label);
+          const hasTip = inner.indexOf('info-tip') !== -1;
+          const align = index === 0 ? 'text-align:left;' : '';
+          const corner = hasTip ? 'padding-right:1.35rem;' : '';
+          return `<th${hasTip ? ' class="info-th"' : ''} style="${th} ${align} ${corner}">${inner}</th>`;
+        }).join('')}
       </tr></thead>
       <tbody>${body}</tbody>
-    </table></div>
-    <p style="color:#64748b; font-size:0.85rem; max-width:760px;">${esc(HOLIDAY_PAY_NOTE)}</p>`;
+    </table></div>`;
 }
 
 function exportHolidayCsv() {
@@ -2675,17 +2880,14 @@ async function loadHoliday() {
   holidayRequestFlash = '';
   let html = `<h3>Holiday</h3>
     ${requestBlock}
-    ${holidayScreenNotes()}
     ${holidayFiguresBlock((staff || []).map((s) => {
       const balance = holidayBalance(s, clocksByStaff[s.id] || [], yearStart, today, rateHistory);
-      return {
-        name: s.name,
-        balance,
-        detailsHtml: `<button type="button" onclick="openHolidayDetail('${s.id}')">Details</button>`
-      };
+      return { name: s.name, balance, staffId: s.id };
     }))}
     <div id="holiday-detail" style="margin-top:1.5rem;"></div>`;
   tab.innerHTML = html;
+  bindInfoTips(tab);
+  bindHolidayRows(tab, openHolidayDetail, 'holiday-detail');
   bindHolidayRequestActions(tab, {
     onDecide: (id, choice) => decideOwnerHolidayRequest(id, choice)
   });
@@ -2713,10 +2915,9 @@ async function openHolidayDetail(staffId) {
     <p style="color:#64748b; font-size:0.9rem; margin-top:0;">Left to book ${formatHolidayDays(balance.remaining)} days. Holiday owed ${formatHolidayDays(balance.owedDays)} days. ${balance.entitlement != null ? `Entitlement ${formatHolidayDays(balance.entitlement)} days this holiday year.` : ''} Staff cannot see this.</p>
     ${balance.openingExpired && balance.opening ? '<p style="color:#b45309; font-size:0.9rem;">The opening balance you entered was for a previous holiday year, so it is not counted. Enter a new one if days carry over.</p>' : ''}
     <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:end; margin:0.75rem 0 1rem;">
-      <label>Opening balance (days)<br><input type="number" step="0.1" id="hol-open-days-${s.id}" data-loaded="${esc(balance.opening)}" data-date="${esc(loadedDate)}" value="${esc(balance.opening)}" style="padding:0.3rem; width:120px;"></label>
+      <div><span class="info-field-label">Opening balance (days) ${infoTip('Opening balance', HOLIDAY_OPENING_HELP)}</span><br><input type="number" step="0.1" id="hol-open-days-${s.id}" data-loaded="${esc(balance.opening)}" data-date="${esc(loadedDate)}" value="${esc(balance.opening)}" style="padding:0.3rem; width:120px;"></div>
       <label>Days worked per week<br><input type="number" min="0" max="7" step="0.5" id="hol-days-week-${s.id}" value="${balance.daysPerWeek}" style="padding:0.3rem; width:80px;"></label>
       <button type="button" onclick="saveHolidaySettings('${s.id}')">Save holiday balance</button>
-      <p style="flex:1 1 100%; color:#64748b; font-size:0.85rem; max-width:640px; margin:0;">${esc(holidayOpeningHelp())}</p>
     </div>
     <h4 style="margin-bottom:0.35rem;">Booked periods</h4>
     <div>${periods.map((p, i) => `<div>${esc(p.start)} → ${esc(p.end)} <button type="button" onclick="removeHolidayPeriod('${s.id}',${i})" style="font-size:0.75rem;">Remove</button></div>`).join('') || '<span style="color:#94a3b8;">None booked</span>'}</div>
@@ -2726,6 +2927,7 @@ async function openHolidayDetail(staffId) {
       <button type="button" onclick="addHolidayPeriod('${s.id}')">Add booked period</button>
     </div>
   `;
+  bindInfoTips(box);
 }
 window.openHolidayDetail = openHolidayDetail;
 
@@ -3318,9 +3520,9 @@ async function openEmployeeProfile(staffId) {
       <label>Agreed start date<br><input type="date" id="edit-start" value="${staff.starter_form_data?.agreed_start_date || ''}" style="width:100%;" onchange="saveAgreedTerms('${staffId}')"></label>
       <label>Agreed pay rate (£ per hour)<br><input type="number" id="edit-rate" step="0.01" min="0" value="${staff.starter_form_data?.agreed_pay_rate || staff.hourly_rate || ''}" style="width:100%;" onchange="saveAgreedTerms('${staffId}')"></label>
       <p style="font-size:0.8rem; color:#64748b; margin:0;">Shown to the employee on their invite and starter form. They cannot change these.</p>
-      <label>Opening holiday balance (days)<br><input type="number" step="0.1" id="edit-hol-open" data-loaded="${esc(staff.holiday_opening_days ?? 0)}" data-date="${esc(staff.holiday_opening_date ? String(staff.holiday_opening_date).slice(0, 10) : '')}" value="${staff.holiday_opening_days ?? 0}" style="width:100%;"></label>
+      <span class="info-field-label">Opening holiday balance (days) ${infoTip('Opening balance', HOLIDAY_OPENING_HELP)}</span><br><input type="number" step="0.1" id="edit-hol-open" data-loaded="${esc(staff.holiday_opening_days ?? 0)}" data-date="${esc(staff.holiday_opening_date ? String(staff.holiday_opening_date).slice(0, 10) : '')}" value="${staff.holiday_opening_days ?? 0}" style="width:100%;">
       <label>Days worked per week<br><input type="number" min="0" max="7" step="0.5" id="edit-hol-days" value="${staff.holiday_days_per_week ?? 5}" style="width:100%;"></label>
-      <p style="font-size:0.8rem; color:#64748b; margin:0;">${esc(holidayOpeningHelp())} ${esc(HOLIDAY_BOOK_LINE)} Staff cannot see this.</p>
+      <p style="font-size:0.8rem; color:#64748b; margin:0;">Staff cannot see this.</p>
       <label>Photo<br><input type="file" id="photo-upload" accept="image/*"></label>
       <button type="submit">Save Details</button>
     </form>
@@ -3345,6 +3547,7 @@ async function openEmployeeProfile(staffId) {
     document.getElementById('show-pin-btn').textContent = showing ? 'Show' : 'Hide';
   };
   document.getElementById('send-invite-btn').onclick = () => sendPasswordInvite(staffId);
+  bindInfoTips(tab);
 }
 
 async function sendPasswordInvite(staffId) {

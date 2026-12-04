@@ -548,19 +548,17 @@ async function renderManagerHoliday() {
     return {
       name: s.name,
       balance,
-      detailsHtml: managerSelf(s.id) ? '' : `<button type="button" data-hol="${esc(s.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Details</button>`
+      staffId: managerSelf(s.id) ? '' : s.id
     };
   });
   body.innerHTML = `
     <h3>Holiday</h3>
     ${requestBlock}
-    ${typeof holidayScreenNotes === 'function' ? holidayScreenNotes() : ''}
     ${typeof holidayFiguresBlock === 'function' ? holidayFiguresBlock(holidayRows) : ''}
     <div id="manager-holiday-detail" style="margin-top:1rem;"></div>
   `;
-  body.querySelectorAll('[data-hol]').forEach((btn) => {
-    btn.onclick = () => openManagerHoliday(btn.getAttribute('data-hol'));
-  });
+  if (typeof bindInfoTips === 'function') bindInfoTips(body);
+  if (typeof bindHolidayRows === 'function') bindHolidayRows(body, openManagerHoliday, 'manager-holiday-detail');
   if (typeof bindHolidayRequestActions === 'function') {
     bindHolidayRequestActions(body, {
       onDecide: (id, choice) => decideManagerHolidayRequest(id, choice)
@@ -613,10 +611,9 @@ function openManagerHoliday(id) {
     <p style="color:#64748b; font-size:0.9rem;">Left to book ${formatHolidayDays(balance.remaining)} days. Holiday owed ${formatHolidayDays(balance.owedDays)} days. ${balance.entitlement != null ? `Entitlement ${formatHolidayDays(balance.entitlement)} days this holiday year.` : ''} Staff cannot see this.</p>
     ${balance.openingExpired && balance.opening ? '<p style="color:#b45309; font-size:0.9rem;">The opening balance you entered was for a previous holiday year, so it is not counted. Enter a new one if days carry over.</p>' : ''}
     <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:end;">
-      <label>Opening balance (days)<br><input id="mgr-hol-open" type="number" step="0.1" data-loaded="${esc(s.holiday_opening_days || 0)}" data-date="${esc(loadedDate)}" value="${esc(s.holiday_opening_days || 0)}" style="width:120px;"></label>
+      <div><span class="info-field-label">Opening balance (days) ${infoTip('Opening balance', HOLIDAY_OPENING_HELP)}</span><br><input id="mgr-hol-open" type="number" step="0.1" data-loaded="${esc(s.holiday_opening_days || 0)}" data-date="${esc(loadedDate)}" value="${esc(s.holiday_opening_days || 0)}" style="width:120px;"></div>
       <label>Days worked per week<br><input id="mgr-hol-week" type="number" min="0" max="7" step="0.5" value="${esc(week)}" style="width:80px;"></label>
       <button type="button" id="mgr-hol-save">Save holiday balance</button>
-      <p style="flex:1 1 100%; color:#64748b; font-size:0.85rem; max-width:640px; margin:0;">${esc(holidayOpeningHelp())}</p>
     </div>
     <h4 style="margin-top:1rem;">Booked periods</h4>
     ${periods.map((p, i) => `<div>${esc(p.start)} → ${esc(p.end)} <button type="button" data-hol-remove="${i}" style="background:transparent; color:#b91c1c; border:none;">Remove</button></div>`).join('') || '<p style="color:#94a3b8;">None booked</p>'}
@@ -631,6 +628,7 @@ function openManagerHoliday(id) {
   box.querySelectorAll('[data-hol-remove]').forEach((btn) => {
     btn.onclick = () => removeManagerHoliday(s.id, Number(btn.getAttribute('data-hol-remove')));
   });
+  if (typeof bindInfoTips === 'function') bindInfoTips(box);
 }
 
 async function saveManagerHoliday(id) {
