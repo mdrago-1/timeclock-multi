@@ -1432,6 +1432,9 @@ function showMemberPortal(staff) {
     <label style="display:flex; align-items:center; gap:0.5rem; margin:0.4rem 0 0.75rem;">
       <input type="checkbox" id="notify-shift-start" ${staff.notify_shift_start ? 'checked' : ''} onchange="saveMemberNotifications('${staff.id}')"> Shift start reminders
     </label>
+    <h3 style="margin-top:2rem;">Holiday requests</h3>
+    <p style="color:#64748b; font-size:0.9rem; max-width:560px;">Request full days off. Add a short note if you want. You can cancel a request until it is decided.</p>
+    <div id="member-holiday-requests" style="margin-top:0.5rem;">Loading...</div>
     <h3 style="margin-top:2rem;">My Shifts</h3>
     <div id="member-shifts" style="margin-top:0.5rem;">Loading...</div>
     <h3 style="margin-top:2rem;">My Hours</h3>
@@ -1442,8 +1445,183 @@ function showMemberPortal(staff) {
     document.getElementById('starter-form').onsubmit = (e) => submitStarterForm(e, staff.id);
   }
   document.getElementById('member-pin-form').onsubmit = (e) => updateMyPin(e, staff.id);
+  loadMemberHolidayRequests(staff);
   loadMemberShifts(staff.name);
   loadMemberHours();
+}
+
+function holidayRequestsNeedUpdate(error) {
+  const msg = String((error && (error.message || error.details || error.hint)) || '');
+  return /holiday_requests|decide_holiday_request|schema cache|does not exist|could not find the function|could not find the table/i.test(msg);
+}
+
+function formatHolidayRequestDate(value) {
+  const raw = String(value || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const d = parseLocalDate(raw);
+  if (!d || Number.isNaN(d.getTime())) return raw;
+  return formatDate(d);
+}
+
+function holidayRequestStatusLabel(status) {
+  if (status === 'approved') return 'Approved';
+  if (status === 'rejected') return 'Rejected';
+  if (status === 'cancelled') return 'Cancelled';
+  return 'Pending';
+}
+
+function holidayRequestRowsHtml(rows, options) {
+  const mode = options.mode;
+  const nameFor = options.nameFor || null;
+  const isOwn = options.isOwn || (() => false);
+  const list = rows || [];
+  const pending = list.filter((row) => row.status === 'pending');
+  const history = list.filter((row) => row.status !== 'pending').slice(0, 40);
+  const line = (row) => {
+    const dates = `${esc(formatHolidayRequestDate(row.start_date))} – ${esc(formatHolidayRequestDate(row.end_date))}`;
+    const note = row.note ? esc(row.note) : '<span style="color:#94a3b8;">No note</span>';
+    let action = esc(holidayRequestStatusLabel(row.status));
+    if (row.status === 'pending' && mode === 'employee') {
+      action = `Pending <button type="button" data-holiday-cancel="${esc(row.id)}" style="margin-left:0.35rem; background:white; color:#0f172a; border:1px solid #e2e8f0;">Cancel</button>`;
+    } else if (row.status === 'pending' && (mode === 'owner' || mode === 'manager')) {
+      action = isOwn(row.staff_id)
+        ? 'Pending <span style="color:#64748b; margin-left:0.35rem;">You cannot decide your own request</span>'
+        : `Pending <button type="button" data-holiday-decide="${esc(row.id)}" data-holiday-choice="approved" style="margin-left:0.35rem; background:#0f172a; color:white;">Approve</button><button type="button" data-holiday-decide="${esc(row.id)}" data-holiday-choice="rejected" style="margin-left:0.35rem; background:white; color:#0f172a; border:1px solid #e2e8f0;">Reject</button>`;
+    }
+    const who = nameFor ? `<td style="padding:0.45rem; border-bottom:1px solid #f1f5f9;">${esc(nameFor(row.staff_id) || 'Employee')}</td>` : '';
+    return `<tr>${who}<td style="padding:0.45rem; border-bottom:1px solid #f1f5f9; white-space:nowrap;">${dates}</td><td style="padding:0.45rem; border-bottom:1px solid #f1f5f9;">${note}</td><td style="padding:0.45rem; border-bottom:1px solid #f1f5f9; text-align:right;">${action}</td></tr>`;
+  };
+  const head = `<tr style="background:#f8fafc;">${nameFor ? '<th style="text-align:left; padding:0.45rem;">Name</th>' : ''}<th style="text-align:left; padding:0.45rem;">Dates</th><th style="text-align:left; padding:0.45rem;">Note</th><th style="text-align:right; padding:0.45rem;">Status</th></tr>`;
+  const table = (title, items, empty) => `<h4 style="margin:0.9rem 0 0.35rem;">${title}</h4>${items.length ? `<div style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; background:white;">${head}${items.map(line).join('')}</table></div>` : `<p style="color:#64748b; margin:0.25rem 0 0.5rem;">${empty}</p>`}`;
+  return table('Pending requests', pending, 'No pending requests.') + table('Decided requests', history, 'None yet.');
+}
+
+function holidayRequestBlock(query, options) {
+  if (query.error) {
+    const missing = holidayRequestsNeedUpdate(query.error);
+    const text = missing
+      ? 'Holiday requests need the database update. It has not been run yet.'
+      : (query.error.message || 'Could not load holiday requests.');
+    return `<p style="color:${missing ? '#b45309' : '#dc2626'};">${esc(text)}</p>`;
+  }
+  const flash = options.flash
+    ? `<p id="holiday-request-flash" role="status" style="font-weight:700; color:${options.flashOk ? '#166534' : '#991b1b'}; background:${options.flashOk ? '#dcfce7' : '#fee2e2'}; border:1px solid ${options.flashOk ? '#86efac' : '#fca5a5'}; display:inline-block; padding:0.35rem 0.75rem; border-radius:8px; margin:0.5rem 0;">${esc(options.flash)}</p>`
+    : '';
+  const intro = options.mode === 'employee'
+    ? ''
+    : '<p style="color:#64748b; font-size:0.9rem; margin:0.35rem 0 0;">Approve adds those dates as a booked period. Reject leaves booked periods unchanged. A request can only be decided once.</p>';
+  return `${flash}${intro}<div id="holiday-request-board">${holidayRequestRowsHtml(query.data || [], options)}</div>`;
+}
+
+function bindHolidayRequestActions(root, handlers) {
+  if (!root) return;
+  root.querySelectorAll('[data-holiday-cancel]').forEach((btn) => {
+    btn.onclick = () => handlers.onCancel && handlers.onCancel(btn.getAttribute('data-holiday-cancel'));
+  });
+  root.querySelectorAll('[data-holiday-decide]').forEach((btn) => {
+    btn.onclick = () => handlers.onDecide && handlers.onDecide(btn.getAttribute('data-holiday-decide'), btn.getAttribute('data-holiday-choice'));
+  });
+}
+
+function paintMemberHolidayMessage(text, ok) {
+  const msg = document.getElementById('member-hol-msg');
+  if (!msg) return;
+  msg.textContent = text || '';
+  msg.style.color = ok ? '#166534' : '#991b1b';
+}
+
+async function loadMemberHolidayRequests(staff, flash) {
+  const el = document.getElementById('member-holiday-requests');
+  if (!el) return;
+  try {
+    const query = await db.from('holiday_requests')
+      .select('id, start_date, end_date, note, status, created_at')
+      .eq('staff_id', staff.id)
+      .order('created_at', { ascending: false });
+    if (query.error) {
+      const missing = holidayRequestsNeedUpdate(query.error);
+      const text = missing
+        ? 'Holiday requests need the database update. It has not been run yet.'
+        : (query.error.message || 'Could not load holiday requests.');
+      el.innerHTML = `<p style="color:${missing ? '#b45309' : '#dc2626'};">${esc(text)}</p>`;
+      return;
+    }
+    el.innerHTML = `
+      <form id="member-holiday-form" style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:end; margin:0.75rem 0;">
+        <label>Start<br><input type="date" id="member-hol-start" required></label>
+        <label>End<br><input type="date" id="member-hol-end" required></label>
+        <label>Note (optional)<br><input type="text" id="member-hol-note" maxlength="500" style="width:220px;"></label>
+        <button type="submit">Request holiday</button>
+      </form>
+      <p id="member-hol-msg" role="status" style="font-weight:700; min-height:1.2rem; margin:0.15rem 0 0.35rem;"></p>
+      ${holidayRequestRowsHtml(query.data || [], { mode: 'employee' })}
+    `;
+    if (flash) paintMemberHolidayMessage(flash, true);
+    const form = document.getElementById('member-holiday-form');
+    if (form) form.onsubmit = (event) => submitMemberHolidayRequest(event, staff);
+    bindHolidayRequestActions(el, {
+      onCancel: (id) => cancelMemberHolidayRequest(id, staff)
+    });
+  } catch (err) {
+    el.innerHTML = `<p style="color:#dc2626;">${esc(err.message || 'Could not load holiday requests.')}</p>`;
+  }
+}
+
+async function submitMemberHolidayRequest(event, staff) {
+  event.preventDefault();
+  const start = document.getElementById('member-hol-start')?.value || '';
+  const end = document.getElementById('member-hol-end')?.value || '';
+  const note = (document.getElementById('member-hol-note')?.value || '').trim().slice(0, 500);
+  if (!start || !end || end < start) {
+    paintMemberHolidayMessage('Pick a start date and an end date on or after it.', false);
+    return;
+  }
+  const button = event.submitter || event.target.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  const { error } = await db.from('holiday_requests').insert({
+    owner_id: staff.owner_id,
+    staff_id: staff.id,
+    start_date: start,
+    end_date: end,
+    note,
+    status: 'pending'
+  });
+  if (button) button.disabled = false;
+  if (error) {
+    paintMemberHolidayMessage(
+      holidayRequestsNeedUpdate(error)
+        ? 'Holiday requests need the database update. It has not been run yet.'
+        : (error.message || 'Could not send the request.'),
+      false
+    );
+    return;
+  }
+  try { await notifyHolidayRequest('submitted'); } catch (err) { /* no holiday sender yet */ }
+  await loadMemberHolidayRequests(staff, 'Request sent. It is pending.');
+}
+
+async function cancelMemberHolidayRequest(id, staff) {
+  const { data, error } = await db.from('holiday_requests')
+    .update({ status: 'cancelled' })
+    .eq('id', id)
+    .eq('staff_id', staff.id)
+    .eq('status', 'pending')
+    .select('id');
+  if (error) {
+    paintMemberHolidayMessage(
+      holidayRequestsNeedUpdate(error)
+        ? 'Holiday requests need the database update. It has not been run yet.'
+        : (error.message || 'Could not cancel the request.'),
+      false
+    );
+    return;
+  }
+  if (!data || !data.length) {
+    await loadMemberHolidayRequests(staff);
+    paintMemberHolidayMessage('That request is no longer pending.', false);
+    return;
+  }
+  await loadMemberHolidayRequests(staff, 'Request cancelled.');
 }
 
 async function loadMemberShifts() {
@@ -2167,6 +2345,45 @@ function formatStamp(iso) {
   return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${String(d.getFullYear()).slice(-2)} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+let holidayRequestFlash = '';
+let holidayRequestFlashOk = true;
+let holidayDecisionBusy = false;
+
+async function decideHolidayRequest(id, decision) {
+  const { data, error } = await db.rpc('decide_holiday_request', { p_id: id, p_decision: decision });
+  if (error) return { error };
+  try { await notifyHolidayRequest(decision); } catch (err) { /* no holiday sender yet */ }
+  let payload = data || {};
+  if (typeof data === 'string') {
+    try { payload = JSON.parse(data); } catch (err) { payload = {}; }
+  }
+  if (decision === 'approved' && payload.already_booked) {
+    return { message: 'Those dates were already booked. The request is approved.' };
+  }
+  if (decision === 'approved') return { message: 'Request approved. The dates are booked.' };
+  return { message: 'Request rejected. No booked period was added.' };
+}
+
+async function decideOwnerHolidayRequest(id, decision) {
+  if (holidayDecisionBusy) return;
+  holidayDecisionBusy = true;
+  try {
+    const result = await decideHolidayRequest(id, decision);
+    if (result.error) {
+      holidayRequestFlashOk = false;
+      holidayRequestFlash = holidayRequestsNeedUpdate(result.error)
+        ? 'Holiday requests need the database update. It has not been run yet.'
+        : (result.error.message || 'Could not update the request.');
+    } else {
+      holidayRequestFlashOk = true;
+      holidayRequestFlash = result.message;
+    }
+    await loadHoliday();
+  } finally {
+    holidayDecisionBusy = false;
+  }
+}
+
 async function loadHoliday() {
   const tab = document.getElementById('holiday-tab');
   if (!tab) return;
@@ -2185,7 +2402,21 @@ async function loadHoliday() {
       clocksByStaff[clock.staff_id].push(clock);
     });
   }
+  const holidayNames = {};
+  (staff || []).forEach((person) => { holidayNames[person.id] = person.name; });
+  const requestQuery = await db.from('holiday_requests')
+    .select('id, staff_id, start_date, end_date, note, status, created_at, decided_at')
+    .eq('owner_id', currentUser.id)
+    .order('created_at', { ascending: false });
+  const requestBlock = holidayRequestBlock(requestQuery, {
+    mode: 'owner',
+    nameFor: (id) => holidayNames[id] || 'Employee',
+    flash: holidayRequestFlash,
+    flashOk: holidayRequestFlashOk
+  });
+  holidayRequestFlash = '';
   let html = `<h3>Holiday</h3>
+    ${requestBlock}
     <p style="color:#64748b; font-size:0.9rem; max-width:720px;">Accrued and taken start from the later of this holiday year and each employee's balance-as-at date. Booked holiday counts Monday to Friday. Upcoming days are shown separately and are not taken off the remaining balance until they have passed.</p>
     <div style="overflow-x:auto; margin-top:1rem;"><table style="width:100%; min-width:760px; border-collapse:collapse;"><thead><tr style="background:#f8fafc;"><th style="text-align:left; padding:0.5rem; border-bottom:1px solid #e2e8f0;">Name</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Type</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Hours worked</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Accrued (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Taken (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Upcoming (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Remaining (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;"></th></tr></thead><tbody>`;
   for (const s of staff || []) {
@@ -2207,6 +2438,11 @@ async function loadHoliday() {
   }
   html += '</tbody></table></div><div id="holiday-detail" style="margin-top:1.5rem;"></div>';
   tab.innerHTML = html;
+  bindHolidayRequestActions(tab, {
+    onDecide: (id, choice) => decideOwnerHolidayRequest(id, choice)
+  });
+  const holidayFlash = document.getElementById('holiday-request-flash');
+  if (holidayFlash) setTimeout(() => { if (holidayFlash.isConnected) holidayFlash.remove(); }, 6000);
 }
 
 async function openHolidayDetail(staffId) {
@@ -4372,7 +4608,7 @@ async function loadSchedule() {
   table += '</tbody></table></div>';
   table += `<div style="margin-bottom:1.5rem;">
     <button type="button" onclick="saveScheduleTable(true)" style="background:#0f172a; color:white;">Save Schedule</button>
-    <span id="schedule-saved" style="margin-left:0.75rem; color:#16a34a; font-weight:600;"></span>
+    <span id="schedule-saved" role="status" aria-live="polite" style="margin-left:0.75rem; font-weight:700;"></span>
     <button onclick="sendToAllTeam()" style="margin-left:0.5rem; background:#0f172a; color:white;">Send to member portal</button>
   </div>`;
   table += `<div style="border-top:1px solid #e2e8f0; padding-top:1.5rem;">
@@ -4619,6 +4855,17 @@ function buildShiftEmailHtml(shifts, weekStart, weekEnd) {
   return html;
 }
 
+// Holiday notices are not sent yet. Send-Schedule has no holiday action, and
+// there is no other mail or push path for requests. Do not add a second toggle
+// or a new email product here. When a sender exists, this is the only place
+// that should call it:
+//   submitted — if the owner's profiles.notify_holiday_request is on
+//   approved or rejected — if that employee's staff.notify_holiday_result is on
+// Never include pay, bank details, or another employee's details.
+async function notifyHolidayRequest(kind) {
+  void kind;
+}
+
 async function sendEmail(payload) {
   const { data: sessionData } = await db.auth.getSession();
   const token = sessionData?.session?.access_token;
@@ -4697,7 +4944,51 @@ async function sendToAllTeam() {
 }
 window.sendToAllTeam = sendToAllTeam;
 
+let scheduleSaveToken = 0;
+
+function paintScheduleResult(ok, message) {
+  const note = document.getElementById('schedule-saved');
+  if (!note) return;
+  clearTimeout(note._hideTimer);
+  note.dataset.state = ok ? 'ok' : 'err';
+  note.setAttribute('role', 'status');
+  note.textContent = message;
+  note.style.display = 'inline-block';
+  note.style.marginLeft = '0.75rem';
+  note.style.fontWeight = '700';
+  note.style.padding = '0.35rem 0.75rem';
+  note.style.borderRadius = '8px';
+  note.style.color = ok ? '#166534' : '#991b1b';
+  note.style.background = ok ? '#dcfce7' : '#fee2e2';
+  note.style.border = ok ? '1px solid #86efac' : '1px solid #fca5a5';
+  if (ok) {
+    note._hideTimer = setTimeout(() => {
+      if (note.dataset.state === 'ok' && note.textContent === message) {
+        note.textContent = '';
+        note.dataset.state = '';
+        note.style.background = '';
+        note.style.border = '';
+        note.style.padding = '';
+        note.style.color = '';
+      }
+    }, 4000);
+  }
+}
+
+function clearScheduleError() {
+  const note = document.getElementById('schedule-saved');
+  if (!note || note.dataset.state !== 'err') return;
+  clearTimeout(note._hideTimer);
+  note.textContent = '';
+  note.dataset.state = '';
+  note.style.background = '';
+  note.style.border = '';
+  note.style.padding = '';
+  note.style.color = '';
+}
+
 async function saveScheduleTable(showMessage) {
+  const token = ++scheduleSaveToken;
   const week = getWeekRange(currentWeekOffset);
   const rows = document.querySelectorAll('#schedule-tab tbody tr');
   const toInsert = [];
@@ -4722,22 +5013,26 @@ async function saveScheduleTable(showMessage) {
   });
   const startDate = toDateString(week.start);
   const endDate = toDateString(week.end);
-  await db.from('schedules').delete().eq('owner_id', currentUser.id).gte('date', startDate).lte('date', endDate);
+  const deleted = await db.from('schedules').delete().eq('owner_id', currentUser.id).gte('date', startDate).lte('date', endDate);
+  if (token !== scheduleSaveToken) return;
+  if (deleted.error) {
+    paintScheduleResult(false, 'Could not save the schedule: ' + (deleted.error.message || 'the week could not be updated'));
+    return;
+  }
   if (toInsert.length) {
     let { error } = await db.from('schedules').insert(toInsert);
     if (error && /staff_id/i.test(error.message || '')) {
       const withoutId = toInsert.map(({ staff_id, ...rest }) => rest);
       ({ error } = await db.from('schedules').insert(withoutId));
     }
-    if (error) return alert(error.message);
-  }
-  if (showMessage) {
-    const note = document.getElementById('schedule-saved');
-    if (note) {
-      note.textContent = 'Schedule saved';
-      setTimeout(() => { if (note.textContent === 'Schedule saved') note.textContent = ''; }, 2500);
+    if (token !== scheduleSaveToken) return;
+    if (error) {
+      paintScheduleResult(false, 'Could not save the schedule: ' + error.message + ' The week was cleared before the new shifts could be written. Press Save Schedule to try again.');
+      return;
     }
   }
+  if (showMessage) paintScheduleResult(true, 'Schedule saved');
+  else clearScheduleError();
 }
 window.saveScheduleTable = saveScheduleTable;
 

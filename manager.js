@@ -4,6 +4,10 @@ let managerStaff = [];
 let managerTab = '';
 let managerWeekOffset = 0;
 let managerPayReady = true;
+let managerShiftNote = '';
+let managerShiftNoteOk = true;
+let managerHolidayFlash = '';
+let managerHolidayFlashOk = true;
 
 const MANAGER_PERMS = [
   ['employees', 'Employees'],
@@ -312,6 +316,7 @@ async function renderManagerSchedule() {
       <button type="button" id="mgr-week-next">→</button>
     </div>
     <p style="color:#64748b; font-size:0.9rem;">Wages are not shown.</p>
+    <p id="manager-shift-note" role="status" aria-live="polite" style="display:none; font-weight:700; padding:0.35rem 0.75rem; border-radius:8px; margin:0 0 0.75rem;"></p>
     <div style="overflow-x:auto;">
       <table style="border-collapse:collapse; width:100%; background:white; min-width:720px;">
         <thead><tr>
@@ -345,8 +350,16 @@ async function renderManagerSchedule() {
       <button type="submit">Save shift</button>
     </form>
   `;
-  document.getElementById('mgr-week-prev').onclick = () => { managerWeekOffset -= 1; renderManagerSchedule(); };
-  document.getElementById('mgr-week-next').onclick = () => { managerWeekOffset += 1; renderManagerSchedule(); };
+  document.getElementById('mgr-week-prev').onclick = () => {
+    managerWeekOffset -= 1;
+    managerShiftNote = '';
+    renderManagerSchedule();
+  };
+  document.getElementById('mgr-week-next').onclick = () => {
+    managerWeekOffset += 1;
+    managerShiftNote = '';
+    renderManagerSchedule();
+  };
   body.querySelectorAll('[data-add-shift]').forEach((btn) => {
     btn.onclick = () => {
       const form = document.getElementById('manager-shift-form');
@@ -364,6 +377,32 @@ async function renderManagerSchedule() {
   });
   document.getElementById('mgr-send-all').onclick = sendManagerShiftsToTeam;
   document.getElementById('manager-shift-form').onsubmit = saveManagerShift;
+  paintManagerShiftNote();
+}
+
+function paintManagerShiftNote() {
+  const note = document.getElementById('manager-shift-note');
+  if (!note) return;
+  clearTimeout(window._mgrShiftNoteTimer);
+  if (!managerShiftNote) {
+    note.style.display = 'none';
+    note.textContent = '';
+    return;
+  }
+  note.style.display = 'inline-block';
+  note.textContent = managerShiftNote;
+  note.style.color = managerShiftNoteOk ? '#166534' : '#991b1b';
+  note.style.background = managerShiftNoteOk ? '#dcfce7' : '#fee2e2';
+  note.style.border = managerShiftNoteOk ? '1px solid #86efac' : '1px solid #fca5a5';
+  if (managerShiftNoteOk) {
+    const shown = managerShiftNote;
+    window._mgrShiftNoteTimer = setTimeout(() => {
+      if (managerShiftNote === shown) {
+        managerShiftNote = '';
+        paintManagerShiftNote();
+      }
+    }, 4000);
+  }
 }
 
 async function saveManagerShift(e) {
@@ -379,13 +418,27 @@ async function saveManagerShift(e) {
     start_time: start,
     end_time: end
   });
-  if (error) return alert(error.message || 'Could not save the shift');
+  if (error) {
+    managerShiftNote = 'Could not save the shift: ' + (error.message || 'Could not save the shift');
+    managerShiftNoteOk = false;
+    paintManagerShiftNote();
+    return;
+  }
+  managerShiftNote = 'Shift saved';
+  managerShiftNoteOk = true;
   await renderManagerSchedule();
 }
 
 async function removeManagerShift(id) {
   const { error } = await db.from('schedules').delete().eq('id', id).eq('owner_id', managerOwnerId());
-  if (error) return alert(error.message || 'Could not remove the shift');
+  if (error) {
+    managerShiftNote = 'Could not remove the shift: ' + (error.message || 'Could not remove the shift');
+    managerShiftNoteOk = false;
+    paintManagerShiftNote();
+    return;
+  }
+  managerShiftNote = 'Shift removed';
+  managerShiftNoteOk = true;
   await renderManagerSchedule();
 }
 
@@ -473,8 +526,26 @@ async function renderManagerHoliday() {
   managerStaff = rows.filter((row) => !row.archived);
   const yearStart = (managerBusiness && managerBusiness.holiday_year_start) || '01-01';
   const today = new Date();
+  const holidayNames = {};
+  managerStaff.forEach((person) => { holidayNames[person.id] = person.name; });
+  let requestBlock = '<p style="color:#b45309;">Holiday requests need the database update. It has not been run yet.</p>';
+  if (typeof holidayRequestBlock === 'function') {
+    const requestQuery = await db.from('holiday_requests')
+      .select('id, staff_id, start_date, end_date, note, status, created_at, decided_at')
+      .eq('owner_id', managerOwnerId())
+      .order('created_at', { ascending: false });
+    requestBlock = holidayRequestBlock(requestQuery, {
+      mode: 'manager',
+      nameFor: (id) => holidayNames[id] || 'Employee',
+      isOwn: (id) => managerSelf(id),
+      flash: managerHolidayFlash,
+      flashOk: managerHolidayFlashOk
+    });
+  }
+  managerHolidayFlash = '';
   body.innerHTML = `
     <h3>Holiday</h3>
+    ${requestBlock}
     <p style="color:#64748b; font-size:0.9rem;">Same hours, accrued, Taken, Upcoming and Remaining as the owner screen. You cannot change your own holiday.</p>
     <div style="overflow-x:auto;">
       <table style="width:100%; border-collapse:collapse; background:white; min-width:760px;">
@@ -514,6 +585,33 @@ async function renderManagerHoliday() {
   body.querySelectorAll('[data-hol]').forEach((btn) => {
     btn.onclick = () => openManagerHoliday(btn.getAttribute('data-hol'));
   });
+  if (typeof bindHolidayRequestActions === 'function') {
+    bindHolidayRequestActions(body, {
+      onDecide: (id, choice) => decideManagerHolidayRequest(id, choice)
+    });
+  }
+  const holidayFlash = document.getElementById('holiday-request-flash');
+  if (holidayFlash) setTimeout(() => { if (holidayFlash.isConnected) holidayFlash.remove(); }, 6000);
+}
+
+async function decideManagerHolidayRequest(id, decision) {
+  if (typeof decideHolidayRequest !== 'function' || holidayDecisionBusy) return;
+  holidayDecisionBusy = true;
+  try {
+    const result = await decideHolidayRequest(id, decision);
+    if (result.error) {
+      managerHolidayFlashOk = false;
+      managerHolidayFlash = (typeof holidayRequestsNeedUpdate === 'function' && holidayRequestsNeedUpdate(result.error))
+        ? 'Holiday requests need the database update. It has not been run yet.'
+        : (result.error.message || 'Could not update the request.');
+    } else {
+      managerHolidayFlashOk = true;
+      managerHolidayFlash = result.message;
+    }
+    await renderManagerHoliday();
+  } finally {
+    holidayDecisionBusy = false;
+  }
 }
 
 function managerHolidayStaff(row) {
