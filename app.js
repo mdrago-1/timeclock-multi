@@ -2232,11 +2232,154 @@ function weekdayCount(windowStart, windowEndExclusive, periodStart, periodEnd) {
   return count;
 }
 
-function holidayBalance(staff, clocks, yearStart, today) {
+const HOLIDAY_OPENING_HELP = 'Opening balance (days): extra days added to this employee\'s holiday for the current holiday year, for example missed sign-ins or days carried over. It is added to what they have earned so far. Holiday already taken is still taken off. Hours worked before they started signing in: multiply the hours by 0.1207, divide by 8, and enter the days.';
+const HOLIDAY_BOOK_LINE = 'Left to book = earned so far + opening balance - holiday taken - holiday booked for later this holiday year. Holiday owed is the same without taking off booked days still to come, shown in days and as a £ estimate.';
+const HOLIDAY_PAY_NOTE = 'Holiday owed (£) is an estimate: days owed x hourly rate x average hours in a working day (from the last 12 weeks of clocks, or 8 hours if there is no history). It excludes employer National Insurance and pension.';
+
+function holidayOpeningHelp() {
+  return HOLIDAY_OPENING_HELP;
+}
+
+function holidayScreenNotes() {
+  return `<p style="color:#64748b; font-size:0.9rem; max-width:760px;">${esc(HOLIDAY_OPENING_HELP)}</p>
+    <p style="color:#64748b; font-size:0.9rem; max-width:760px;">${esc(HOLIDAY_BOOK_LINE)}</p>`;
+}
+
+function londonParts(date) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(date);
+  const map = {};
+  parts.forEach((part) => { map[part.type] = part.value; });
+  return {
+    y: Number(map.year),
+    m: Number(map.month),
+    d: Number(map.day),
+    h: Number(map.hour),
+    min: Number(map.minute),
+    s: Number(map.second)
+  };
+}
+
+function londonMidnight(y, m, d) {
+  const guess = Date.UTC(y, m - 1, d, 0, 0, 0);
+  const offsetAt = (ms) => {
+    const z = londonParts(new Date(ms));
+    return Date.UTC(z.y, z.m - 1, z.d, z.h, z.min, z.s) - ms;
+  };
+  let midnight = guess - offsetAt(guess);
+  midnight = guess - offsetAt(midnight);
+  return new Date(midnight);
+}
+
+function nextLondonMidnight(date) {
+  const z = londonParts(date);
+  const utc = new Date(Date.UTC(z.y, z.m - 1, z.d));
+  utc.setUTCDate(utc.getUTCDate() + 1);
+  return londonMidnight(utc.getUTCFullYear(), utc.getUTCMonth() + 1, utc.getUTCDate());
+}
+
+function holidayPayWindow(today) {
+  const z = londonParts(today);
+  const back = new Date(Date.UTC(z.y, z.m - 1, z.d));
+  back.setUTCDate(back.getUTCDate() - 84);
+  return {
+    from: londonMidnight(back.getUTCFullYear(), back.getUTCMonth() + 1, back.getUTCDate()),
+    until: today
+  };
+}
+
+function holidayFetchFrom(year, today) {
+  const payFrom = new Date(holidayPayWindow(today).from.getTime() - 36 * 3600000);
+  const yearFrom = new Date(year.start.getTime() - 48 * 3600000);
+  return payFrom < yearFrom ? payFrom : yearFrom;
+}
+
+function hoursByLondonDay(entries, from, until) {
+  const sorted = [...(entries || [])].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const days = {};
+  let lastIn = null;
+  sorted.forEach((entry) => {
+    const ts = new Date(entry.timestamp);
+    if (Number.isNaN(ts.getTime())) return;
+    if (entry.type === 'in' || entry.type === 'break_end') {
+      lastIn = ts;
+      return;
+    }
+    if ((entry.type === 'out' || entry.type === 'break_start') && lastIn) {
+      let cursor = lastIn < from ? from : lastIn;
+      const end = ts > until ? until : ts;
+      while (cursor < end) {
+        const boundary = nextLondonMidnight(cursor);
+        const sliceEnd = boundary < end ? boundary : end;
+        const hours = (sliceEnd - cursor) / 3600000;
+        if (hours > 0) {
+          const key = londonParts(cursor);
+          const ymd = String(key.y) + '-' + String(key.m).padStart(2, '0') + '-' + String(key.d).padStart(2, '0');
+          days[ymd] = (days[ymd] || 0) + hours;
+        }
+        if (sliceEnd <= cursor) break;
+        cursor = sliceEnd;
+      }
+      lastIn = null;
+    }
+  });
+  return days;
+}
+
+function averageDailyHours(clocks, today) {
+  const window = holidayPayWindow(today);
+  const days = hoursByLondonDay(clocks, window.from, window.until);
+  const worked = Object.values(days).filter((hours) => hours > 0);
+  if (!worked.length) return 8;
+  const total = worked.reduce((sum, hours) => sum + hours, 0);
+  return total / worked.length;
+}
+
+function holidayOpeningSave(loadedDays, loadedDate, rawValue) {
+  const next = rawValue === '' || rawValue == null ? 0 : Number(rawValue);
+  if (!Number.isFinite(next)) return { error: 'Opening balance must be a number of days.' };
+  const prev = loadedDays === '' || loadedDays == null ? 0 : Number(loadedDays);
+  const prevDays = Number.isFinite(prev) ? prev : 0;
+  if (next === prevDays) return { days: next, date: loadedDate || null };
+  if (next === 0) return { days: 0, date: null };
+  return { days: next, date: toDateString(new Date()) };
+}
+
+function validHolidayYearStart(value) {
+  const match = /^(\d{2})-(\d{2})$/.exec(value || '');
+  if (!match) return false;
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  if (month < 1 || month > 12) return false;
+  const probe = new Date(Date.UTC(2023, month - 1, day));
+  return probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
+
+function holidayBalance(staff, clocks, yearStart, today, rateHistory) {
   const year = holidayYearWindow(yearStart, today);
   const asAt = holidayDate(staff.holiday_opening_date);
-  const opening = Number(staff.holiday_opening_days);
-  const openingDays = Number.isFinite(opening) ? opening : 0;
+  const storedOpening = Number(staff.holiday_opening_days);
+  const storedOpeningDays = Number.isFinite(storedOpening) ? storedOpening : 0;
+  // holiday_opening_date only says which holiday year an opening balance belongs to.
+  // It does not reset accrual or hide holiday already taken. There is no archived-style
+  // as-at date: older rows with a blank date still count for this year.
+  let openingDays = 0;
+  let openingExpired = false;
+  const inThisYear = !asAt || (asAt >= year.start && asAt < year.end);
+  if (!inThisYear) {
+    openingDays = 0;
+    openingExpired = !!(asAt && asAt < year.start);
+  } else {
+    openingDays = storedOpeningDays;
+  }
   const typeRaw = String(staff.worker_type || '').trim();
   const hourly = typeRaw === 'hourly' || typeRaw === 'irregular';
   const salaried = typeRaw === 'salaried';
@@ -2244,12 +2387,12 @@ function holidayBalance(staff, clocks, yearStart, today) {
   const storedWeek = Number(staff.holiday_days_per_week);
   const daysPerWeek = Number.isFinite(storedWeek) ? Math.min(7, Math.max(0, storedWeek)) : 5;
   const started = holidayDate(staff.starter_form_data && staff.starter_form_data.agreed_start_date);
-  let countFrom = new Date(year.start);
-  if (asAt && asAt > countFrom) countFrom = asAt;
-  if (salaried && started && started > countFrom) countFrom = new Date(started);
   const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const hoursUntil = today < year.end ? today : year.end;
-  const hours = hoursInWindow(clocks, countFrom, hoursUntil);
+  let accrualFrom = new Date(year.start);
+  if (salaried && started && started > accrualFrom) accrualFrom = new Date(started);
+  const hoursFrom = hourly ? new Date(year.start) : accrualFrom;
+  const hours = hoursInWindow(clocks, hoursFrom, hoursUntil);
   let entitlement = null;
   let accrued = null;
   if (hourly) {
@@ -2257,7 +2400,7 @@ function holidayBalance(staff, clocks, yearStart, today) {
   } else if (salaried) {
     entitlement = roundHoliday(Math.min(28, 5.6 * daysPerWeek));
     const elapsedEnd = today < year.end ? today : year.end;
-    const elapsed = Math.max(0, elapsedEnd - countFrom);
+    const elapsed = Math.max(0, elapsedEnd - accrualFrom);
     const yearMs = year.end - year.start;
     accrued = yearMs > 0 && elapsed > 0 ? roundHoliday(entitlement * (elapsed / yearMs)) : 0;
     if (accrued > entitlement) accrued = entitlement;
@@ -2268,11 +2411,16 @@ function holidayBalance(staff, clocks, yearStart, today) {
     const periodStart = holidayDate(period.start);
     const periodEnd = holidayDate(period.end);
     if (!periodStart || !periodEnd) return;
-    taken += weekdayCount(countFrom, todayStart, periodStart, periodEnd);
-    const upcomingFrom = todayStart > countFrom ? todayStart : countFrom;
-    upcoming += weekdayCount(upcomingFrom, year.end, periodStart, periodEnd);
+    taken += weekdayCount(year.start, todayStart, periodStart, periodEnd);
+    upcoming += weekdayCount(todayStart, year.end, periodStart, periodEnd);
   });
   const accruedDays = accrued == null ? 0 : accrued;
+  const owedDays = roundHoliday(openingDays + accruedDays - taken);
+  const remaining = roundHoliday(openingDays + accruedDays - taken - upcoming);
+  const fallbackRate = parseFloat(staff.hourly_rate) || 0;
+  const hourlyRate = rateForDay(rateHistory || null, staff.id, toDateString(today), fallbackRate);
+  const dayHours = averageDailyHours(clocks, today);
+  const owedPay = hourlyRate > 0 ? Math.round(owedDays * hourlyRate * dayHours * 100) / 100 : null;
   return {
     typeLabel,
     hourly,
@@ -2282,11 +2430,126 @@ function holidayBalance(staff, clocks, yearStart, today) {
     accrued,
     taken,
     upcoming,
-    remaining: roundHoliday(openingDays + accruedDays - taken),
-    opening: openingDays,
+    remaining,
+    owedDays,
+    owedPay,
+    opening: storedOpeningDays,
+    openingDays,
+    openingExpired,
     daysPerWeek
   };
 }
+
+function holidayAccruedHtml(balance) {
+  if (balance.accrued == null) return 'Not set';
+  const total = roundHoliday((balance.accrued || 0) + (balance.openingDays || 0));
+  let html = formatHolidayDays(total);
+  if (balance.openingDays) {
+    html += `<div style="font-size:0.75rem; color:#64748b;">${formatHolidayDays(balance.accrued)} earned + ${formatHolidayDays(balance.openingDays)} opening</div>`;
+  }
+  if (balance.entitlement != null) {
+    html += `<div style="font-size:0.75rem; color:#64748b;">entitlement ${formatHolidayDays(balance.entitlement)} days</div>`;
+  }
+  return html;
+}
+
+function holidayAccruedPlain(balance) {
+  if (balance.accrued == null) return 'Not set';
+  const total = formatHolidayDays(roundHoliday((balance.accrued || 0) + (balance.openingDays || 0)));
+  if (!balance.openingDays) return total;
+  return total + ' (' + formatHolidayDays(balance.accrued) + ' earned + ' + formatHolidayDays(balance.openingDays) + ' opening)';
+}
+
+function holidayMoneyText(balance) {
+  if (balance.owedPay == null) return '—';
+  return '£' + formatPay(balance.owedPay);
+}
+
+let holidayCsvModel = null;
+
+function holidayFiguresBlock(entries) {
+  const th = 'padding:0.5rem; border-bottom:1px solid #e2e8f0;';
+  const td = 'padding:0.5rem; text-align:center; border-bottom:1px solid #f1f5f9;';
+  const headers = ['Name', 'Type', 'Hours worked', 'Accrued (days)', 'Taken (days)', 'Booked (not yet taken)', 'Left to book', 'Holiday owed (days)', 'Holiday owed (£)'];
+  let owedDaysSum = 0;
+  let owedPaySum = 0;
+  let anyPay = false;
+  const csv = [];
+  let body = '';
+  (entries || []).forEach((entry) => {
+    const balance = entry.balance;
+    const over = balance.taken + balance.upcoming > balance.openingDays + (balance.accrued || 0);
+    const red = over ? 'color:#dc2626; font-weight:600;' : '';
+    const money = holidayMoneyText(balance);
+    owedDaysSum += Number(balance.owedDays) || 0;
+    if (balance.owedPay != null) {
+      owedPaySum += balance.owedPay;
+      anyPay = true;
+    }
+    body += `<tr>
+      <td style="padding:0.5rem; text-align:left; border-bottom:1px solid #f1f5f9;">${esc(entry.name)}</td>
+      <td style="${td}">${esc(balance.typeLabel)}</td>
+      <td style="${td}">${formatHolidayDays(balance.hours)}</td>
+      <td style="${td}">${holidayAccruedHtml(balance)}</td>
+      <td style="${td}">${formatHolidayDays(balance.taken)}</td>
+      <td style="${td} ${red}">${formatHolidayDays(balance.upcoming)}</td>
+      <td style="${td} ${red}">${formatHolidayDays(balance.remaining)}</td>
+      <td style="${td}">${formatHolidayDays(balance.owedDays)}</td>
+      <td style="${td}">${esc(money)}</td>
+      <td style="padding:0.5rem; text-align:right; border-bottom:1px solid #f1f5f9;">${entry.detailsHtml || ''}</td>
+    </tr>`;
+    csv.push([
+      entry.name,
+      balance.typeLabel,
+      formatHolidayDays(balance.hours),
+      holidayAccruedPlain(balance),
+      formatHolidayDays(balance.taken),
+      formatHolidayDays(balance.upcoming),
+      formatHolidayDays(balance.remaining),
+      formatHolidayDays(balance.owedDays),
+      money
+    ]);
+  });
+  owedDaysSum = roundHoliday(owedDaysSum);
+  owedPaySum = Math.round(owedPaySum * 100) / 100;
+  const payTotal = anyPay ? '£' + formatPay(owedPaySum) : '—';
+  if (entries && entries.length) {
+    body += `<tr style="font-weight:700;">
+      <td style="padding:0.5rem; text-align:left;">Total</td>
+      <td></td><td></td><td></td><td></td><td></td><td></td>
+      <td style="${td}">${formatHolidayDays(owedDaysSum)}</td>
+      <td style="${td}">${esc(payTotal)}</td>
+      <td></td>
+    </tr>`;
+    csv.push(['Total', '', '', '', '', '', '', formatHolidayDays(owedDaysSum), payTotal]);
+  } else {
+    body = '<tr><td colspan="10" style="padding:0.5rem; color:#64748b;">No employees.</td></tr>';
+  }
+  holidayCsvModel = csv;
+  return `
+    <div style="margin:0.75rem 0;"><button type="button" onclick="exportHolidayCsv()">Export CSV</button></div>
+    <div style="overflow-x:auto;"><table style="width:100%; min-width:980px; border-collapse:collapse; background:white;">
+      <thead><tr style="background:#f8fafc;">
+        ${headers.map((label, index) => `<th style="${th} ${index === 0 ? 'text-align:left;' : ''}">${esc(label)}</th>`).join('')}
+        <th style="${th}"></th>
+      </tr></thead>
+      <tbody>${body}</tbody>
+    </table></div>
+    <p style="color:#64748b; font-size:0.85rem; max-width:760px;">${esc(HOLIDAY_PAY_NOTE)}</p>`;
+}
+
+function exportHolidayCsv() {
+  if (!holidayCsvModel) return;
+  const headers = ['Name', 'Type', 'Hours worked', 'Accrued (days)', 'Taken (days)', 'Booked (not yet taken)', 'Left to book', 'Holiday owed (days)', 'Holiday owed (£)'];
+  const lines = [headers.map(csvField).join(',')];
+  holidayCsvModel.forEach((row) => lines.push(row.map(csvField).join(',')));
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'holiday-owed.csv';
+  a.click();
+}
+window.exportHolidayCsv = exportHolidayCsv;
 
 function documentStoragePath(value) {
   if (!value) return '';
@@ -2387,8 +2650,10 @@ async function loadHoliday() {
   const { data: staff } = await db.from('staff').select('*').eq('owner_id', currentUser.id).eq('archived', false).order('name');
   const ids = (staff || []).map((s) => s.id);
   const clocksByStaff = {};
+  const fetchFrom = holidayFetchFrom(year, today).toISOString();
+  const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
+  const rateHistory = rateQuery.error ? null : (rateQuery.data || []);
   if (ids.length) {
-    const fetchFrom = new Date(year.start.getTime() - 48 * 3600000).toISOString();
     const { data: clocks } = await db.from('clocks').select('staff_id, timestamp, type').in('staff_id', ids).gte('timestamp', fetchFrom).order('timestamp');
     (clocks || []).forEach((clock) => {
       if (!clocksByStaff[clock.staff_id]) clocksByStaff[clock.staff_id] = [];
@@ -2410,26 +2675,16 @@ async function loadHoliday() {
   holidayRequestFlash = '';
   let html = `<h3>Holiday</h3>
     ${requestBlock}
-    <p style="color:#64748b; font-size:0.9rem; max-width:720px;">Accrued and taken start from the later of this holiday year and each employee's balance-as-at date. Booked holiday counts Monday to Friday. Upcoming days are shown separately and are not taken off the remaining balance until they have passed.</p>
-    <div style="overflow-x:auto; margin-top:1rem;"><table style="width:100%; min-width:760px; border-collapse:collapse;"><thead><tr style="background:#f8fafc;"><th style="text-align:left; padding:0.5rem; border-bottom:1px solid #e2e8f0;">Name</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Type</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Hours worked</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Accrued (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Taken (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Upcoming (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;">Remaining (days)</th><th style="padding:0.5rem; border-bottom:1px solid #e2e8f0;"></th></tr></thead><tbody>`;
-  for (const s of staff || []) {
-    const balance = holidayBalance(s, clocksByStaff[s.id] || [], yearStart, today);
-    const over = balance.taken + balance.upcoming > balance.opening + (balance.accrued || 0);
-    const accruedCell = balance.accrued == null
-      ? 'Not set'
-      : `${formatHolidayDays(balance.accrued)}${balance.entitlement != null ? `<div style="font-size:0.75rem; color:#64748b;">entitlement ${formatHolidayDays(balance.entitlement)} days</div>` : ''}`;
-    html += `<tr style="border-bottom:1px solid #f1f5f9;">
-      <td style="padding:0.6rem;">${esc(s.name)}</td>
-      <td style="padding:0.6rem; text-align:center;">${esc(balance.typeLabel)}</td>
-      <td style="padding:0.6rem; text-align:center;">${formatHolidayDays(balance.hours)}</td>
-      <td style="padding:0.6rem; text-align:center;">${accruedCell}</td>
-      <td style="padding:0.6rem; text-align:center;">${formatHolidayDays(balance.taken)}</td>
-      <td style="padding:0.6rem; text-align:center; ${over ? 'color:#dc2626; font-weight:600;' : ''}">${formatHolidayDays(balance.upcoming)}</td>
-      <td style="padding:0.6rem; text-align:center;">${formatHolidayDays(balance.remaining)}</td>
-      <td style="padding:0.6rem; text-align:right;"><button type="button" onclick="openHolidayDetail('${s.id}')">Details</button></td>
-    </tr>`;
-  }
-  html += '</tbody></table></div><div id="holiday-detail" style="margin-top:1.5rem;"></div>';
+    ${holidayScreenNotes()}
+    ${holidayFiguresBlock((staff || []).map((s) => {
+      const balance = holidayBalance(s, clocksByStaff[s.id] || [], yearStart, today, rateHistory);
+      return {
+        name: s.name,
+        balance,
+        detailsHtml: `<button type="button" onclick="openHolidayDetail('${s.id}')">Details</button>`
+      };
+    }))}
+    <div id="holiday-detail" style="margin-top:1.5rem;"></div>`;
   tab.innerHTML = html;
   bindHolidayRequestActions(tab, {
     onDecide: (id, choice) => decideOwnerHolidayRequest(id, choice)
@@ -2445,21 +2700,23 @@ async function openHolidayDetail(staffId) {
   const yearStart = profile?.holiday_year_start || '01-01';
   const today = new Date();
   const year = holidayYearWindow(yearStart, today);
-  const fetchFrom = new Date(year.start.getTime() - 48 * 3600000).toISOString();
+  const fetchFrom = holidayFetchFrom(year, today).toISOString();
   const { data: clocks } = await db.from('clocks').select('timestamp, type').eq('staff_id', staffId).gte('timestamp', fetchFrom).order('timestamp');
-  const balance = holidayBalance(s, clocks || [], yearStart, today);
+  const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
+  const balance = holidayBalance(s, clocks || [], yearStart, today, rateQuery.error ? null : (rateQuery.data || []));
   const periods = s.holiday_booked || [];
-  const asAt = s.holiday_opening_date ? String(s.holiday_opening_date).slice(0, 10) : '';
+  const loadedDate = s.holiday_opening_date ? String(s.holiday_opening_date).slice(0, 10) : '';
   const box = document.getElementById('holiday-detail');
   if (!box) return;
   box.innerHTML = `
     <h4 style="margin-bottom:0.25rem;">${esc(s.name)}</h4>
-    <p style="color:#64748b; font-size:0.9rem; margin-top:0;">Remaining ${formatHolidayDays(balance.remaining)} days. ${balance.entitlement != null ? `Entitlement ${formatHolidayDays(balance.entitlement)} days this holiday year.` : ''} Staff cannot see this.</p>
+    <p style="color:#64748b; font-size:0.9rem; margin-top:0;">Left to book ${formatHolidayDays(balance.remaining)} days. Holiday owed ${formatHolidayDays(balance.owedDays)} days. ${balance.entitlement != null ? `Entitlement ${formatHolidayDays(balance.entitlement)} days this holiday year.` : ''} Staff cannot see this.</p>
+    ${balance.openingExpired && balance.opening ? '<p style="color:#b45309; font-size:0.9rem;">The opening balance you entered was for a previous holiday year, so it is not counted. Enter a new one if days carry over.</p>' : ''}
     <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:end; margin:0.75rem 0 1rem;">
-      <label>Opening balance (days)<br><input type="number" step="0.1" id="hol-open-days-${s.id}" value="${balance.opening}" style="padding:0.3rem; width:120px;"></label>
-      <label>Balance as at<br><input type="date" id="hol-open-date-${s.id}" value="${asAt}" style="padding:0.3rem;"></label>
+      <label>Opening balance (days)<br><input type="number" step="0.1" id="hol-open-days-${s.id}" data-loaded="${esc(balance.opening)}" data-date="${esc(loadedDate)}" value="${esc(balance.opening)}" style="padding:0.3rem; width:120px;"></label>
       <label>Days worked per week<br><input type="number" min="0" max="7" step="0.5" id="hol-days-week-${s.id}" value="${balance.daysPerWeek}" style="padding:0.3rem; width:80px;"></label>
       <button type="button" onclick="saveHolidaySettings('${s.id}')">Save holiday balance</button>
+      <p style="flex:1 1 100%; color:#64748b; font-size:0.85rem; max-width:640px; margin:0;">${esc(holidayOpeningHelp())}</p>
     </div>
     <h4 style="margin-bottom:0.35rem;">Booked periods</h4>
     <div>${periods.map((p, i) => `<div>${esc(p.start)} → ${esc(p.end)} <button type="button" onclick="removeHolidayPeriod('${s.id}',${i})" style="font-size:0.75rem;">Remove</button></div>`).join('') || '<span style="color:#94a3b8;">None booked</span>'}</div>
@@ -2473,16 +2730,16 @@ async function openHolidayDetail(staffId) {
 window.openHolidayDetail = openHolidayDetail;
 
 async function saveHolidaySettings(staffId) {
-  const openingRaw = document.getElementById('hol-open-days-' + staffId)?.value ?? '';
-  const asAt = document.getElementById('hol-open-date-' + staffId)?.value || '';
+  const openingInput = document.getElementById('hol-open-days-' + staffId);
+  const openingRaw = openingInput?.value ?? '';
   const weekRaw = document.getElementById('hol-days-week-' + staffId)?.value ?? '';
-  const opening = openingRaw === '' ? 0 : Number(openingRaw);
+  const openingSaved = holidayOpeningSave(openingInput?.dataset.loaded, openingInput?.dataset.date, openingRaw);
   const week = weekRaw === '' ? 5 : Number(weekRaw);
-  if (!Number.isFinite(opening)) return alert('Opening balance must be a number of days.');
+  if (openingSaved.error) return alert(openingSaved.error);
   if (!Number.isFinite(week) || week < 0 || week > 7) return alert('Days worked per week must be between 0 and 7.');
   const { error } = await db.from('staff').update({
-    holiday_opening_days: opening,
-    holiday_opening_date: asAt || null,
+    holiday_opening_days: openingSaved.days,
+    holiday_opening_date: openingSaved.date,
     holiday_days_per_week: week
   }).eq('id', staffId).eq('owner_id', currentUser.id);
   if (error) {
@@ -2613,8 +2870,8 @@ async function loadSettings() {
   const now = formatHHMM(new Date());
   tab.innerHTML = `
     <h3>Holiday year</h3>
-    <label>Starts on (MM-DD)<br>
-      <input type="text" id="holiday-year-start" value="${profile?.holiday_year_start || '01-01'}" style="width:120px;">
+    <label>Starts on (MM-DD, for example 09-01 for 1 September)<br>
+      <input type="text" id="holiday-year-start" value="${esc(profile?.holiday_year_start || '01-01')}" style="width:120px;">
     </label>
     <button type="button" id="save-holiday-year" style="margin:0.5rem 0 1.5rem;">Save</button>
     <h3>Notifications</h3>
@@ -2673,7 +2930,7 @@ async function loadSettings() {
     <div id="keypad-devices" style="margin-top:1rem; max-width:420px;"></div>
 
     <h3 style="margin-top:2rem;">Managers</h3>
-    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">Invite someone to help with this business. They sign in with their own email. They never see pay, bank details, National Insurance, or starter-form files.</p>
+    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">Invite someone to help with this business. They sign in with their own email. They never see bank details, National Insurance, or starter-form files.</p>
     <div id="owner-managers"></div>
 
     <h3 style="margin-top:2rem;">Clock-In Keypad Login</h3>
@@ -2686,8 +2943,9 @@ async function loadSettings() {
     </form>
   `;
   document.getElementById('save-holiday-year').onclick = async () => {
-    if (!(await appConfirm('This will affect all holiday calculations. Confirm these changes?'))) return;
     const val = document.getElementById('holiday-year-start').value.trim() || '01-01';
+    if (!validHolidayYearStart(val)) return alert('Use MM-DD, for example 09-01 for 1 September.');
+    if (!(await appConfirm('This will affect all holiday calculations. Confirm these changes?'))) return;
     const { error } = await db.from('profiles').update({ holiday_year_start: val }).eq('id', currentUser.id);
     if (error) return alert('Could not save: ' + error.message);
     alert('Holiday year start saved');
@@ -3060,10 +3318,9 @@ async function openEmployeeProfile(staffId) {
       <label>Agreed start date<br><input type="date" id="edit-start" value="${staff.starter_form_data?.agreed_start_date || ''}" style="width:100%;" onchange="saveAgreedTerms('${staffId}')"></label>
       <label>Agreed pay rate (£ per hour)<br><input type="number" id="edit-rate" step="0.01" min="0" value="${staff.starter_form_data?.agreed_pay_rate || staff.hourly_rate || ''}" style="width:100%;" onchange="saveAgreedTerms('${staffId}')"></label>
       <p style="font-size:0.8rem; color:#64748b; margin:0;">Shown to the employee on their invite and starter form. They cannot change these.</p>
-      <label>Opening holiday balance (days)<br><input type="number" step="0.1" id="edit-hol-open" value="${staff.holiday_opening_days ?? 0}" style="width:100%;"></label>
-      <label>Balance as at<br><input type="date" id="edit-hol-asat" value="${staff.holiday_opening_date ? String(staff.holiday_opening_date).slice(0, 10) : ''}" style="width:100%;"></label>
+      <label>Opening holiday balance (days)<br><input type="number" step="0.1" id="edit-hol-open" data-loaded="${esc(staff.holiday_opening_days ?? 0)}" data-date="${esc(staff.holiday_opening_date ? String(staff.holiday_opening_date).slice(0, 10) : '')}" value="${staff.holiday_opening_days ?? 0}" style="width:100%;"></label>
       <label>Days worked per week<br><input type="number" min="0" max="7" step="0.5" id="edit-hol-days" value="${staff.holiday_days_per_week ?? 5}" style="width:100%;"></label>
-      <p style="font-size:0.8rem; color:#64748b; margin:0;">Holiday before the as-at date is not counted. The opening balance stands in for it. Staff cannot see this.</p>
+      <p style="font-size:0.8rem; color:#64748b; margin:0;">${esc(holidayOpeningHelp())} ${esc(HOLIDAY_BOOK_LINE)} Staff cannot see this.</p>
       <label>Photo<br><input type="file" id="photo-upload" accept="image/*"></label>
       <button type="submit">Save Details</button>
     </form>
@@ -3161,12 +3418,13 @@ async function saveProfile(e, staffId) {
   const openingRaw = document.getElementById('edit-hol-open')?.value;
   const weekRaw = document.getElementById('edit-hol-days')?.value;
   if (openingRaw != null) {
-    const opening = openingRaw === '' ? 0 : Number(openingRaw);
     const week = weekRaw === '' || weekRaw == null ? 5 : Number(weekRaw);
-    if (!Number.isFinite(opening)) return alert('Opening balance must be a number of days.');
+    const openingInput = document.getElementById('edit-hol-open');
+    const openingSaved = holidayOpeningSave(openingInput?.dataset.loaded, openingInput?.dataset.date, openingRaw);
+    if (openingSaved.error) return alert(openingSaved.error);
     if (!Number.isFinite(week) || week < 0 || week > 7) return alert('Days worked per week must be between 0 and 7.');
-    updates.holiday_opening_days = opening;
-    updates.holiday_opening_date = document.getElementById('edit-hol-asat')?.value || null;
+    updates.holiday_opening_days = openingSaved.days;
+    updates.holiday_opening_date = openingSaved.date;
     updates.holiday_days_per_week = week;
   }
   const { data: existing } = await db.from('staff').select('starter_form_data, hourly_rate').eq('id', staffId).eq('owner_id', currentUser.id).single();

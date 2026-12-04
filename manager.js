@@ -543,43 +543,19 @@ async function renderManagerHoliday() {
     });
   }
   managerHolidayFlash = '';
+  const holidayRows = managerStaff.map((s) => {
+    const balance = holidayBalance(managerHolidayStaff(s), s.clocks || [], yearStart, today, null);
+    return {
+      name: s.name,
+      balance,
+      detailsHtml: managerSelf(s.id) ? '' : `<button type="button" data-hol="${esc(s.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Details</button>`
+    };
+  });
   body.innerHTML = `
     <h3>Holiday</h3>
     ${requestBlock}
-    <p style="color:#64748b; font-size:0.9rem;">Same hours, accrued, Taken, Upcoming and Remaining as the owner screen. You cannot change your own holiday.</p>
-    <div style="overflow-x:auto;">
-      <table style="width:100%; border-collapse:collapse; background:white; min-width:760px;">
-        <thead><tr style="background:#f8fafc;">
-          <th style="text-align:left; padding:0.5rem;">Name</th>
-          <th style="padding:0.5rem;">Type</th>
-          <th style="padding:0.5rem;">Hours worked</th>
-          <th style="padding:0.5rem;">Accrued (days)</th>
-          <th style="padding:0.5rem;">Taken</th>
-          <th style="padding:0.5rem;">Upcoming</th>
-          <th style="padding:0.5rem;">Remaining</th>
-          <th></th>
-        </tr></thead>
-        <tbody>
-          ${managerStaff.map((s) => {
-            const balance = holidayBalance(managerHolidayStaff(s), s.clocks || [], yearStart, today);
-            const over = balance.taken + balance.upcoming > balance.opening + (balance.accrued || 0);
-            const accruedCell = balance.accrued == null
-              ? 'Not set'
-              : `${formatHolidayDays(balance.accrued)}${balance.entitlement != null ? `<div style="font-size:0.75rem; color:#64748b;">entitlement ${formatHolidayDays(balance.entitlement)} days</div>` : ''}`;
-            return `<tr>
-              <td style="padding:0.5rem;">${esc(s.name)}</td>
-              <td style="padding:0.5rem; text-align:center;">${esc(balance.typeLabel)}</td>
-              <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.hours)}</td>
-              <td style="padding:0.5rem; text-align:center;">${accruedCell}</td>
-              <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.taken)}</td>
-              <td style="padding:0.5rem; text-align:center; ${over ? 'color:#dc2626; font-weight:600;' : ''}">${formatHolidayDays(balance.upcoming)}</td>
-              <td style="padding:0.5rem; text-align:center;">${formatHolidayDays(balance.remaining)}</td>
-              <td style="padding:0.5rem; text-align:right;">${managerSelf(s.id) ? '' : `<button type="button" data-hol="${esc(s.id)}" style="background:white; color:#0f172a; border:1px solid #e2e8f0;">Details</button>`}</td>
-            </tr>`;
-          }).join('') || '<tr><td colspan="8" style="padding:0.5rem; color:#64748b;">No employees.</td></tr>'}
-        </tbody>
-      </table>
-    </div>
+    ${typeof holidayScreenNotes === 'function' ? holidayScreenNotes() : ''}
+    ${typeof holidayFiguresBlock === 'function' ? holidayFiguresBlock(holidayRows) : ''}
     <div id="manager-holiday-detail" style="margin-top:1rem;"></div>
   `;
   body.querySelectorAll('[data-hol]').forEach((btn) => {
@@ -628,15 +604,19 @@ function openManagerHoliday(id) {
   const box = document.getElementById('manager-holiday-detail');
   if (!s || !box || managerSelf(s.id)) return;
   const periods = Array.isArray(s.holiday_booked) ? s.holiday_booked : [];
-  const asAt = s.holiday_opening_date ? String(s.holiday_opening_date).slice(0, 10) : '';
+  const loadedDate = s.holiday_opening_date ? String(s.holiday_opening_date).slice(0, 10) : '';
   const week = s.holiday_days_per_week == null ? 5 : s.holiday_days_per_week;
+  const yearStart = (managerBusiness && managerBusiness.holiday_year_start) || '01-01';
+  const balance = holidayBalance(managerHolidayStaff(s), s.clocks || [], yearStart, new Date(), null);
   box.innerHTML = `
     <h4>${esc(s.name)}</h4>
+    <p style="color:#64748b; font-size:0.9rem;">Left to book ${formatHolidayDays(balance.remaining)} days. Holiday owed ${formatHolidayDays(balance.owedDays)} days. ${balance.entitlement != null ? `Entitlement ${formatHolidayDays(balance.entitlement)} days this holiday year.` : ''} Staff cannot see this.</p>
+    ${balance.openingExpired && balance.opening ? '<p style="color:#b45309; font-size:0.9rem;">The opening balance you entered was for a previous holiday year, so it is not counted. Enter a new one if days carry over.</p>' : ''}
     <div style="display:flex; flex-wrap:wrap; gap:0.75rem; align-items:end;">
-      <label>Opening balance (days)<br><input id="mgr-hol-open" type="number" step="0.1" value="${esc(s.holiday_opening_days || 0)}" style="width:120px;"></label>
-      <label>Balance as at<br><input id="mgr-hol-asat" type="date" value="${esc(asAt)}"></label>
+      <label>Opening balance (days)<br><input id="mgr-hol-open" type="number" step="0.1" data-loaded="${esc(s.holiday_opening_days || 0)}" data-date="${esc(loadedDate)}" value="${esc(s.holiday_opening_days || 0)}" style="width:120px;"></label>
       <label>Days worked per week<br><input id="mgr-hol-week" type="number" min="0" max="7" step="0.5" value="${esc(week)}" style="width:80px;"></label>
       <button type="button" id="mgr-hol-save">Save holiday balance</button>
+      <p style="flex:1 1 100%; color:#64748b; font-size:0.85rem; max-width:640px; margin:0;">${esc(holidayOpeningHelp())}</p>
     </div>
     <h4 style="margin-top:1rem;">Booked periods</h4>
     ${periods.map((p, i) => `<div>${esc(p.start)} → ${esc(p.end)} <button type="button" data-hol-remove="${i}" style="background:transparent; color:#b91c1c; border:none;">Remove</button></div>`).join('') || '<p style="color:#94a3b8;">None booked</p>'}
@@ -654,14 +634,19 @@ function openManagerHoliday(id) {
 }
 
 async function saveManagerHoliday(id) {
-  const opening = document.getElementById('mgr-hol-open').value;
+  const openingInput = document.getElementById('mgr-hol-open');
+  const opening = openingInput.value;
   const week = document.getElementById('mgr-hol-week').value;
+  const openingSaved = holidayOpeningSave(openingInput.dataset.loaded, openingInput.dataset.date, opening);
+  if (openingSaved.error) return alert(openingSaved.error);
+  const weekDays = week === '' ? 5 : Number(week);
+  if (!Number.isFinite(weekDays) || weekDays < 0 || weekDays > 7) return alert('Days worked per week must be between 0 and 7.');
   const { error } = await db.rpc('manager_set_holiday', {
     p_staff_id: id,
     p_changes: {
-      holiday_opening_days: opening === '' ? 0 : Number(opening),
-      holiday_opening_date: document.getElementById('mgr-hol-asat').value || null,
-      holiday_days_per_week: week === '' ? 5 : Number(week)
+      holiday_opening_days: openingSaved.days,
+      holiday_opening_date: openingSaved.date,
+      holiday_days_per_week: weekDays
     }
   });
   if (error) return alert(error.message || 'Could not save holiday');
