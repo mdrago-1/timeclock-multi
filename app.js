@@ -45,9 +45,149 @@ function showNextNotice() {
 }
 window.alert = appNotice;
 
+const STARTUP_TIMEOUT_MS = 15000;
+const STARTUP_SLOW_NOTICE_MS = 8000;
+let startupSlowTimer = null;
+let startupSettled = false;
+let startupGaveUp = false;
+
+function isStartupSlow(err) {
+  return !!(err && err.code === 'startup-slow');
+}
+
+function isStartupNetwork(err) {
+  if (!err) return false;
+  if (err.status === 0) return true;
+  const text = String(err.message || err.details || err.hint || err);
+  return /failed to fetch|networkerror|network request failed|load failed|offline|timed out|timeout|aborted|err_blocked/i.test(text);
+}
+
+function slowNetworkError() {
+  const err = new Error('slow network');
+  err.code = 'startup-slow';
+  return err;
+}
+
+function throwIfStartupNetwork(error) {
+  if (isStartupNetwork(error)) throw slowNetworkError();
+}
+
+function startupCall(promise, ms) {
+  const limit = ms == null ? STARTUP_TIMEOUT_MS : ms;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(slowNetworkError());
+    }, limit);
+    Promise.resolve(promise).then((value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    }, (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(isStartupNetwork(err) ? slowNetworkError() : err);
+    });
+  });
+}
+
+function paintStartupSlow() {
+  const root = document.documentElement;
+  root.classList.remove('startup-quiet');
+  root.classList.add('startup-pending');
+  const text = document.getElementById('startup-loading-text');
+  if (text) text.textContent = 'Still loading. Your connection looks slow.';
+  const actions = document.getElementById('startup-loading-actions');
+  if (actions) actions.hidden = false;
+}
+
+function armSlowNotice() {
+  if (startupSlowTimer || startupGaveUp || startupSettled) return;
+  startupSlowTimer = setTimeout(() => {
+    startupSlowTimer = null;
+    if (startupSettled || startupGaveUp) return;
+    paintStartupSlow();
+  }, STARTUP_SLOW_NOTICE_MS);
+}
+
+function showStartupLoading() {
+  if (startupGaveUp) return;
+  startupSettled = false;
+  document.documentElement.classList.remove('startup-quiet');
+  document.documentElement.classList.add('startup-pending');
+  const text = document.getElementById('startup-loading-text');
+  if (text) text.textContent = 'Loading…';
+  const actions = document.getElementById('startup-loading-actions');
+  if (actions) actions.hidden = true;
+}
+
+function holdStartupBackdrop() {
+  if (startupGaveUp || startupSettled) return;
+  if (startupSlowTimer) {
+    clearTimeout(startupSlowTimer);
+    startupSlowTimer = null;
+  }
+  document.documentElement.classList.add('startup-pending', 'startup-quiet');
+}
+
+function finishStartupScreen() {
+  if (startupGaveUp) return;
+  startupSettled = true;
+  if (startupSlowTimer) {
+    clearTimeout(startupSlowTimer);
+    startupSlowTimer = null;
+  }
+  document.documentElement.classList.remove('startup-pending', 'startup-quiet');
+}
+window.finishStartupScreen = finishStartupScreen;
+
+function failStartupSlow() {
+  startupGaveUp = true;
+  if (startupSlowTimer) {
+    clearTimeout(startupSlowTimer);
+    startupSlowTimer = null;
+  }
+  paintStartupSlow();
+}
+
+function startupLogOutFresh() {
+  const finish = () => { window.location.reload(); };
+  try { db.auth.stopAutoRefresh(); } catch (err) { /* refresh may already be stopped */ }
+  try { markBusinessSignedOut(); } catch (err) { /* still reload */ }
+  try { clearLocalAuth(); } catch (err) { /* storage may be blocked */ }
+  try {
+    Promise.resolve(db.auth.signOut({ scope: 'local' })).then(finish, finish);
+  } catch (err) {
+    finish();
+  }
+  setTimeout(finish, 1500);
+}
+
+function wireStartupLoading() {
+  const again = document.getElementById('startup-try-again');
+  if (again && !again.dataset.bound) {
+    again.dataset.bound = '1';
+    again.addEventListener('click', () => window.location.reload());
+  }
+  const out = document.getElementById('startup-log-out');
+  if (out && !out.dataset.bound) {
+    out.dataset.bound = '1';
+    out.addEventListener('click', (event) => {
+      event.preventDefault();
+      startupLogOutFresh();
+    });
+  }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   try {
     applyClockStyle();
+    wireStartupLoading();
+    if (document.documentElement.classList.contains('startup-pending')) armSlowNotice();
 
     const setupParams = new URLSearchParams(window.location.search);
     const isPortalSetup = setupParams.get('portal-setup') === '1';
@@ -73,9 +213,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (isRecovery) {
       // Wait a bit for Supabase to process the recovery token
+      armSlowNotice();
       await new Promise(r => setTimeout(r, 500));
       if (!recoveryHandled) {
-        const { data: { session } } = await db.auth.getSession();
+        const { data: { session } } = await startupCall(db.auth.getSession());
         if (session) {
           recoveryHandled = true;
           currentUser = session.user;
@@ -91,20 +232,25 @@ document.addEventListener('DOMContentLoaded', async () => {
       const path = (window.location.pathname || '/').replace(/\/$/, '') || '/';
       const signedOut = await consumeBusinessSignOut();
       if (path === '/keypad') {
+        armSlowNotice();
         await openKeypadPath();
       } else if (signedOut) {
         closeBusinessLogin();
         if (path === '/employee' || path === '/portal') showMemberLogin();
         else showAuth();
       } else {
-      const { data: { session } } = await db.auth.getSession();
+      armSlowNotice();
+      const { data: { session } } = await startupCall(db.auth.getSession());
       if (session) {
-        const { data: profile } = await db.from('profiles').select('id').eq('id', session.user.id).maybeSingle();
+        const profileQuery = await startupCall(db.from('profiles').select('id').eq('id', session.user.id).maybeSingle());
+        throwIfStartupNetwork(profileQuery && profileQuery.error);
+        const profile = profileQuery ? profileQuery.data : null;
         if (profile && path !== '/employee' && path !== '/portal') {
           currentUser = session.user;
           await openBusinessHome();
         } else if (!profile) {
-          const rpc = await db.rpc('my_staff_profile');
+          const rpc = await startupCall(db.rpc('my_staff_profile'));
+          throwIfStartupNetwork(rpc && rpc.error);
           const staff = Array.isArray(rpc.data) ? rpc.data[0] : rpc.data;
           if (staff) {
             currentUser = { id: staff.owner_id, email: session.user.email };
@@ -129,8 +275,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
   } catch (err) {
-    console.error('Startup error:', err);
-    showAuth();
+    if (isStartupSlow(err) || isStartupNetwork(err)) failStartupSlow();
+    else {
+      console.error('Startup error:', err);
+      showAuth();
+    }
   }
   setupEventListeners();
   setInterval(updateTime, 1000);
@@ -514,6 +663,7 @@ function showPaywall(feature) {
 function showAuth() {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('auth-screen').classList.add('active');
+  finishStartupScreen();
   updateShopLogo();
 }
 window.showAuth = showAuth;
@@ -543,6 +693,7 @@ function showPasswordResetForm() {
     };
   }
   screen.classList.add('active');
+  finishStartupScreen();
 }
 
 async function updatePasswordFromReset(e) {
@@ -576,6 +727,7 @@ async function updatePasswordFromReset(e) {
 function showChooser() {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('chooser-screen').classList.add('active');
+  finishStartupScreen();
 }
 window.showChooser = showChooser;
 
@@ -709,6 +861,7 @@ function showKeypadUnset(message) {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   const screen = document.getElementById('keypad-unset-screen');
   if (screen) screen.classList.add('active');
+  finishStartupScreen();
   const title = document.getElementById('keypad-unset-title');
   const text = document.getElementById('keypad-unset-text');
   if (message) {
@@ -997,6 +1150,7 @@ function formatHHMM(date) {
 function showKiosk() {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('kiosk-screen').classList.add('active');
+  finishStartupScreen();
   const paired = !!window._keypadDeviceToken;
   const other = document.getElementById('keypad-other-logins');
   const leave = document.getElementById('keypad-leave-wrap');
@@ -1009,6 +1163,7 @@ function showKiosk() {
 function showAdminPassword() {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('admin-password-screen').classList.add('active');
+  finishStartupScreen();
   const pwInput = document.getElementById('admin-password');
   if (pwInput) {
     pwInput.value = '';
@@ -1035,6 +1190,7 @@ function showAdmin() {
   clearBusinessSignedOutFlag();
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('admin-screen').classList.add('active');
+  finishStartupScreen();
   renderTrialBanner();
   if (!isPaid()) {
     showPlanChoice();
@@ -1045,18 +1201,41 @@ function showAdmin() {
 }
 
 async function openBusinessHome() {
-  managerAccess = null;
-  let access = null;
   try {
-    const res = await db.rpc('my_manager_access');
-    if (!res.error && res.data && res.data.owner_id) access = res.data;
-  } catch (err) { /* treat as not a manager */ }
-
-  let ownsStaff = false;
-  if (currentUser) {
-    const owned = await db.from('staff').select('id').eq('owner_id', currentUser.id).limit(1);
-    ownsStaff = !!(owned.data && owned.data.length);
+    await routeBusinessHome();
+  } catch (err) {
+    if (isStartupSlow(err) || isStartupNetwork(err)) {
+      failStartupSlow();
+      return;
+    }
+    throw err;
   }
+}
+
+async function routeBusinessHome() {
+  managerAccess = null;
+  const accessPromise = startupCall(db.rpc('my_manager_access')).then((res) => {
+    if (res && isStartupNetwork(res.error)) return { network: true };
+    if (res && !res.error && res.data && res.data.owner_id) return { access: res.data };
+    return { access: null };
+  }, (err) => {
+    if (isStartupSlow(err)) throw err;
+    if (isStartupNetwork(err)) return { network: true };
+    return { access: null };
+  });
+  const ownedPromise = currentUser
+    ? startupCall(db.from('staff').select('id').eq('owner_id', currentUser.id).limit(1)).then((owned) => {
+      if (owned && isStartupNetwork(owned.error)) throw slowNetworkError();
+      return { owns: !!(owned && owned.data && owned.data.length) };
+    }, (err) => {
+      if (isStartupSlow(err) || isStartupNetwork(err)) throw (isStartupSlow(err) ? err : slowNetworkError());
+      throw err;
+    })
+    : Promise.resolve({ owns: false });
+  const [accessResult, ownedResult] = await Promise.all([accessPromise, ownedPromise]);
+  if (ownedResult.network) throw slowNetworkError();
+  const access = accessResult.network ? null : accessResult.access;
+  const ownsStaff = !!ownedResult.owns;
 
   if (access && !ownsStaff && typeof showManagerHome === 'function') {
     managerAccess = access;
@@ -1066,29 +1245,36 @@ async function openBusinessHome() {
 
   if (!ownsStaff && typeof showManagerInvites === 'function') {
     try {
-      const pending = await db.rpc('my_pending_manager_invites');
+      const pending = await startupCall(db.rpc('my_pending_manager_invites'));
+      throwIfStartupNetwork(pending && pending.error);
       const invites = !pending.error && Array.isArray(pending.data) ? pending.data : [];
       if (invites.length) {
         showManagerInvites(invites);
         return;
       }
-    } catch (err) { /* no invite list */ }
+    } catch (err) {
+      if (isStartupSlow(err) || isStartupNetwork(err)) throw (isStartupSlow(err) ? err : slowNetworkError());
+    }
   }
 
   let staffProfile = null;
   try {
-    const rpc = await db.rpc('my_staff_profile');
+    const rpc = await startupCall(db.rpc('my_staff_profile'));
+    throwIfStartupNetwork(rpc && rpc.error);
     staffProfile = Array.isArray(rpc.data) ? rpc.data[0] : rpc.data;
     if (staffProfile && !staffProfile.id) staffProfile = null;
-  } catch (err) { /* not an employee */ }
+  } catch (err) {
+    if (isStartupSlow(err) || isStartupNetwork(err)) throw (isStartupSlow(err) ? err : slowNetworkError());
+  }
 
   const existing = await existingBusinessProfile();
   if (ownsStaff || (existing && !staffProfile && !access)) {
-    await refreshPaidStatus();
+    await startupCall(refreshPaidStatus());
     showAdmin();
     return;
   }
 
+  holdStartupBackdrop();
   const yes = await appConfirm('Create a new business with this email?', 'Yes');
   if (!yes) {
     if (access && typeof showManagerHome === 'function') {
@@ -1103,16 +1289,20 @@ async function openBusinessHome() {
     showAuth();
     return;
   }
-  await refreshPaidStatus();
+  showStartupLoading();
+  armSlowNotice();
+  await startupCall(refreshPaidStatus());
   showAdmin();
 }
 
 async function existingBusinessProfile() {
   if (!currentUser) return false;
-  const { data } = await db.from('profiles')
+  const result = await startupCall(db.from('profiles')
     .select('paid, plan, trial_ends_at, essential_paid, subscription_status')
     .eq('id', currentUser.id)
-    .maybeSingle();
+    .maybeSingle());
+  throwIfStartupNetwork(result && result.error);
+  const data = result ? result.data : null;
   if (!data) return false;
   if (data.paid || data.essential_paid) return true;
   if (data.plan === 'essential' || data.plan === 'full' || data.plan === 'expired') return true;
@@ -1148,11 +1338,13 @@ function renderTrialBanner() {
 function showMemberLogin() {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('member-login-screen').classList.add('active');
+  finishStartupScreen();
   document.getElementById('member-email').value = '';
   document.getElementById('member-password').value = '';
 }
 
 function showPortalSetup(email, kind) {
+  finishStartupScreen();
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   const overlay = document.getElementById('portal-setup-overlay');
   if (!overlay) return;
@@ -1282,6 +1474,7 @@ async function memberLogin(e) {
 function showMemberPortal(staff) {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById('member-screen').classList.add('active');
+  finishStartupScreen();
   const content = document.getElementById('member-content');
   let formSection = '';
   if (!staff.starter_form_completed) {

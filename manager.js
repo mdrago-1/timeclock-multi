@@ -40,6 +40,7 @@ function showManagerScreen() {
   document.querySelectorAll('.screen').forEach((s) => s.classList.remove('active'));
   const screen = document.getElementById('manager-screen');
   if (screen) screen.classList.add('active');
+  if (typeof finishStartupScreen === 'function') finishStartupScreen();
   if (typeof closeBusinessLogin === 'function') closeBusinessLogin();
   if (typeof clearBusinessSignedOutFlag === 'function') clearBusinessSignedOutFlag();
 }
@@ -48,6 +49,7 @@ function showManagerInvites(invites) {
   document.querySelectorAll('.screen').forEach((s) => s.classList.remove('active'));
   const screen = document.getElementById('manager-invite-screen');
   if (screen) screen.classList.add('active');
+  if (typeof finishStartupScreen === 'function') finishStartupScreen();
   if (typeof closeBusinessLogin === 'function') closeBusinessLogin();
   const box = document.getElementById('manager-invite-box');
   if (!box) return;
