@@ -613,3 +613,28 @@ button.info-tip-btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 
 .holiday-staff-row:focus-visible { background: #f1f5f9; }
 .holiday-staff-row:focus-visible { outline: 2px solid #2563eb; outline-offset: -2px; }
 
+.plan-lock-card {
+  max-width: 440px;
+  margin: 2rem auto;
+  padding: 1.5rem 1.25rem;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  text-align: center;
+  color: #0f172a;
+}
+.plan-lock-card .plan-lock-icon {
+  width: 36px;
+  height: 36px;
+  color: #64748b;
+}
+.plan-lock-card h3 { margin: 0.75rem 0 0.5rem; font-size: 1.15rem; }
+.plan-lock-card p { color: #475569; line-height: 1.5; margin: 0 0 1rem; }
+.plan-lock-card .plan-lock-action {
+  background: #0f172a;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 0.7rem 1.1rem;
+}
+

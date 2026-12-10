@@ -137,6 +137,17 @@ async function showManagerHome() {
     ? 'Bank details, National Insurance, P45s, photo ID, and starter-form files stay hidden.'
     : 'Pay, bank details, National Insurance, P45s, photo ID, and starter-form files are hidden.';
   panel.innerHTML = `<p style="color:#64748b; margin:0 0 1rem;">${shop} · ${who}. ${hidden}</p><div id="manager-body">Loading…</div>`;
+  const access = typeof managerPlanAccess === 'function' ? managerPlanAccess(managerBusiness) : null;
+  const body = document.getElementById('manager-body');
+  if ((managerTab === 'employees' || managerTab === 'timesheets') && access && !access.paid) {
+    if (typeof showPlanLock === 'function') showPlanLock(body, { kind: 'essentials', audience: 'manager' });
+    return;
+  }
+  if ((managerTab === 'schedule' || managerTab === 'holiday' || managerTab === 'documents') && access && !access.subscription) {
+    const feature = managerTab === 'schedule' ? 'Scheduling' : managerTab === 'holiday' ? 'Holiday' : 'Documents';
+    if (typeof showPlanLock === 'function') showPlanLock(body, { kind: 'full', feature, audience: 'manager' });
+    return;
+  }
   if (managerTab === 'employees') await renderManagerEmployees();
   else if (managerTab === 'schedule') await renderManagerSchedule();
   else if (managerTab === 'timesheets') await renderManagerTimesheets();

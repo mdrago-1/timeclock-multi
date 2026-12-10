@@ -431,34 +431,36 @@ function setupEventListeners() {
     });
   }
 
-  document.querySelectorAll('.tab').forEach(tab => {
+  document.querySelectorAll('#admin-screen .tabs > .tab').forEach(tab => {
     tab.addEventListener('click', () => {
-      document.querySelectorAll('.tab, .tab-content').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('#admin-screen .tab, #admin-screen .tab-content').forEach(el => el.classList.remove('active'));
       tab.classList.add('active');
       const content = document.getElementById(tab.dataset.tab + '-tab');
       if (content) content.classList.add('active');
-      if (tab.dataset.tab === 'timesheets') {
-        if (!isPaid()) { showPlanChoice(); return; }
-        loadTimesheets();
-      }
-      if (tab.dataset.tab === 'staff') {
-        if (!isPaid()) { showPlanChoice(); return; }
-        loadStaff();
-      }
-      if (tab.dataset.tab === 'schedule' || tab.dataset.tab === 'holiday' || tab.dataset.tab === 'statutory') {
-        if (!hasSubscription()) {
-          showPaywall(tab.dataset.tab === 'schedule' ? 'Scheduling' : tab.dataset.tab === 'holiday' ? 'Holiday' : 'Statutory documents');
-          document.querySelector('.tab[data-tab="staff"]')?.classList.add('active');
-          tab.classList.remove('active');
-          document.getElementById('staff-tab')?.classList.add('active');
-          if (content) content.classList.remove('active');
+      const name = tab.dataset.tab;
+      if (name === 'timesheets' || name === 'staff') {
+        if (!isPaid()) {
+          showPlanLock(content, { kind: 'essentials', audience: 'owner' });
+          showPlanChoice();
           return;
         }
-        if (tab.dataset.tab === 'schedule') loadSchedule();
-        if (tab.dataset.tab === 'holiday') loadHoliday();
-        if (tab.dataset.tab === 'statutory') loadStatutory();
+        if (name === 'timesheets') loadTimesheets();
+        else loadStaff();
+        return;
       }
-      if (tab.dataset.tab === 'settings') loadSettings();
+      if (name === 'schedule' || name === 'holiday' || name === 'statutory') {
+        if (!hasSubscription()) {
+          const feature = name === 'schedule' ? 'Scheduling' : name === 'holiday' ? 'Holiday' : 'Statutory documents';
+          showPlanLock(content, { kind: 'full', feature, audience: 'owner' });
+          showPaywall(feature);
+          return;
+        }
+        if (name === 'schedule') loadSchedule();
+        if (name === 'holiday') loadHoliday();
+        if (name === 'statutory') loadStatutory();
+        return;
+      }
+      if (name === 'settings') loadSettings();
     });
   });
 }
@@ -548,6 +550,62 @@ function hasSubscription() {
 function isPaid() {
   return isUserPaid;
 }
+
+function planAccessFromRow(row) {
+  const now = new Date();
+  const trialEnd = row && row.trial_ends_at ? new Date(row.trial_ends_at) : null;
+  const until = row && row.subscription_until ? new Date(row.subscription_until) : null;
+  const plan = (row && row.plan) || null;
+  const subActive = !!(row && (row.subscription_status === 'active' || row.subscription_status === 'trialing'));
+  const essentialPaid = !!(row && (row.essential_paid || plan === 'essential' || (row.paid && plan !== 'full')));
+  const legacyBonus = !plan && !!(row && row.paid) && until && until > now;
+  const inTrial = plan === 'trial' && !!trialEnd && trialEnd > now;
+  const full = (plan === 'full' && (subActive || (!!until && until > now))) || inTrial || legacyBonus;
+  return { paid: !!(full || essentialPaid), subscription: !!full };
+}
+
+function managerPlanAccess(business) {
+  if (!business || typeof business !== 'object') return null;
+  const keys = ['paid', 'essential_paid', 'plan', 'subscription_status', 'subscription_until', 'trial_ends_at'];
+  if (!keys.some((key) => Object.prototype.hasOwnProperty.call(business, key))) return null;
+  return planAccessFromRow(business);
+}
+window.managerPlanAccess = managerPlanAccess;
+
+const PLAN_LOCK_ICON = '<svg class="plan-lock-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 10V8a5 5 0 0 1 10 0v2h1.2A1.8 1.8 0 0 1 20 11.8v8.4A1.8 1.8 0 0 1 18.2 22H5.8A1.8 1.8 0 0 1 4 20.2v-8.4A1.8 1.8 0 0 1 5.8 10H7zm2 0h6V8a3 3 0 0 0-6 0v2zm3 3.2a1.6 1.6 0 0 0-.8 3v1.6h1.6v-1.6a1.6 1.6 0 0 0-.8-3z"/></svg>';
+
+function showPlanLock(panel, options) {
+  if (!panel) return;
+  const kind = options && options.kind === 'full' ? 'full' : 'essentials';
+  const manager = !!(options && options.audience === 'manager');
+  const feature = (options && options.feature) || 'This';
+  let title = 'Trial ended';
+  let message = 'Your trial has ended. Choose Essentials to keep clock-in, employees and timesheets, or Full to keep everything.';
+  let action = '';
+  if (kind === 'essentials') {
+    if (manager) {
+      message = 'The trial for this business has ended. Employees and timesheets stay locked until the owner chooses Essentials (clock-in, employees and timesheets) or Full (everything).';
+    } else {
+      action = '<button type="button" class="plan-lock-action" data-plan-lock="choice">Choose a plan</button>';
+    }
+  } else {
+    title = 'Included with Full';
+    message = feature === 'Scheduling'
+      ? 'Scheduling is available with a Time Rogue subscription (£9.95 per month).'
+      : feature + ' requires a Time Rogue subscription (£9.95 per month).';
+    if (manager) {
+      message = feature + ' needs the monthly Full plan (£9.95 per month). The owner needs to upgrade this business.';
+    } else {
+      action = '<button type="button" class="plan-lock-action" data-plan-lock="full">Upgrade now – £9.95/month</button>';
+    }
+  }
+  panel.innerHTML = `<div class="plan-lock-card">${PLAN_LOCK_ICON}<h3>${title}</h3><p>${message}</p>${action}</div>`;
+  const choice = panel.querySelector('[data-plan-lock="choice"]');
+  if (choice) choice.onclick = () => showPlanChoice();
+  const full = panel.querySelector('[data-plan-lock="full"]');
+  if (full) full.onclick = () => showPaywall(feature);
+}
+window.showPlanLock = showPlanLock;
 
 function appConfirm(message, yesLabel) {
   return new Promise(resolve => {
@@ -1192,12 +1250,13 @@ function showAdmin() {
   document.getElementById('admin-screen').classList.add('active');
   finishStartupScreen();
   renderTrialBanner();
+  updateShopLogo();
   if (!isPaid()) {
+    showPlanLock(document.getElementById('staff-tab'), { kind: 'essentials', audience: 'owner' });
     showPlanChoice();
     return;
   }
   loadStaff();
-  updateShopLogo();
 }
 
 async function openBusinessHome() {
