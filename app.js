@@ -450,7 +450,7 @@ function setupEventListeners() {
       }
       if (name === 'schedule' || name === 'holiday' || name === 'statutory') {
         if (!hasSubscription()) {
-          const feature = name === 'schedule' ? 'Scheduling' : name === 'holiday' ? 'Holiday' : 'Statutory documents';
+          const feature = name === 'schedule' ? 'Scheduling' : name === 'holiday' ? 'Holiday' : 'Documents';
           showPlanLock(content, { kind: 'full', feature, audience: 'owner' });
           showPaywall(feature);
           return;
@@ -1687,6 +1687,8 @@ function showMemberPortal(staff) {
     <h3 style="margin-top:2rem;">Holiday requests</h3>
     <p style="color:#64748b; font-size:0.9rem; max-width:560px;">Request full days off. Add a short note if you want. You can cancel a request until it is decided.</p>
     <div id="member-holiday-requests" style="margin-top:0.5rem;">Loading...</div>
+    <h3 style="margin-top:2rem;">My documents</h3>
+    <div id="member-documents" style="margin-top:0.5rem;">Loading...</div>
     <h3 style="margin-top:2rem;">My Shifts</h3>
     <div id="member-shifts" style="margin-top:0.5rem;">Loading...</div>
     <h3 style="margin-top:2rem;">My Hours</h3>
@@ -1698,8 +1700,88 @@ function showMemberPortal(staff) {
   }
   document.getElementById('member-pin-form').onsubmit = (e) => updateMyPin(e, staff.id);
   loadMemberHolidayRequests(staff);
+  loadMemberDocuments(staff);
   loadMemberShifts(staff.name);
   loadMemberHours();
+}
+
+async function loadMemberDocuments(staff) {
+  const box = document.getElementById('member-documents');
+  if (!box || !staff) return;
+  if (staff.archived) {
+    box.innerHTML = '<p style="color:#94a3b8;">No documents yet.</p>';
+    return;
+  }
+  const personalQuery = await db.from('documents')
+    .select('id, staff_id, type, file_name, title, file_url, shared_at, shared_with_staff')
+    .eq('staff_id', staff.id)
+    .eq('shared_with_staff', true);
+  const receiptQuery = await db.from('team_document_receipts')
+    .select('team_document_id, shared_at')
+    .eq('staff_id', staff.id);
+  const problems = [];
+  if (personalQuery.error) problems.push(personalQuery.error.message || 'Could not load documents');
+  if (receiptQuery.error) problems.push(receiptQuery.error.message || 'Could not load documents');
+  const personal = (personalQuery.data || []).filter((doc) => doc.shared_with_staff && String(doc.staff_id) === String(staff.id));
+  let team = [];
+  if (!receiptQuery.error && (receiptQuery.data || []).length) {
+    const ids = [...new Set(receiptQuery.data.map((row) => row.team_document_id).filter(Boolean))];
+    const teamQuery = ids.length
+      ? await db.from('team_documents').select('id, title, doc_type, file_path, archived_at').in('id', ids)
+      : { data: [] };
+    if (teamQuery.error) problems.push(teamQuery.error.message || 'Could not load documents');
+    const byId = {};
+    (teamQuery.data || []).forEach((row) => { byId[row.id] = row; });
+    team = (receiptQuery.data || []).map((row) => {
+      const doc = byId[row.team_document_id];
+      if (!doc || doc.archived_at) return null;
+      return { id: doc.id, title: doc.title, type: doc.doc_type, path: doc.file_path, shared_at: row.shared_at, kind: 'team' };
+    }).filter(Boolean);
+  }
+  const rows = [
+    ...personal.map((doc) => ({
+      id: doc.id,
+      title: doc.title || doc.file_name || docTypeLabel(doc.type),
+      type: doc.type,
+      path: doc.file_url,
+      shared_at: doc.shared_at,
+      kind: 'personal'
+    })),
+    ...team.map((doc) => ({
+      id: doc.id,
+      title: doc.title || docTypeLabel(doc.type),
+      type: doc.type,
+      path: doc.path,
+      shared_at: doc.shared_at,
+      kind: 'team'
+    }))
+  ];
+  const problemHtml = problems.filter(Boolean).map((msg) => `<p style="color:#b45309;">${esc(msg)}</p>`).join('');
+  if (!rows.length) {
+    box.innerHTML = problemHtml || '<p style="color:#94a3b8;">No documents yet.</p>';
+    return;
+  }
+  box.innerHTML = problemHtml + rows.map((doc) => `
+    <div style="padding:0.45rem 0; border-bottom:1px solid #f1f5f9;">
+      <button type="button" data-member-doc="${esc(doc.kind)}" data-member-id="${esc(doc.id)}" data-member-path="${esc(doc.path || '')}" style="background:transparent; color:#2563eb; border:none; padding:0; text-align:left;">${esc(doc.title)}</button>
+      <div style="color:#64748b; font-size:0.85rem;">${esc(docTypeLabel(doc.type))}${doc.shared_at ? ' · Shared ' + esc(formatStamp(doc.shared_at)) : ''}</div>
+    </div>
+  `).join('');
+  box.querySelectorAll('[data-member-doc]').forEach((btn) => {
+    btn.onclick = () => openMemberDocument(btn.getAttribute('data-member-path'), btn.getAttribute('data-member-doc'), btn.getAttribute('data-member-id'), staff);
+  });
+}
+
+async function openMemberDocument(path, kind, id, staff) {
+  const stored = documentStoragePath(path);
+  const signed = await db.storage.from('documents').createSignedUrl(stored, 60 * 60);
+  if (signed.error || !signed.data || !signed.data.signedUrl) {
+    return alert((signed.error && signed.error.message) || 'Could not open this file');
+  }
+  const marked = await db.rpc('mark_my_document_opened', { p_kind: kind, p_id: id });
+  window.open(signed.data.signedUrl, '_blank', 'noopener');
+  if (marked.error) alert(marked.error.message);
+  if (staff) loadMemberDocuments(staff);
 }
 
 function holidayRequestsNeedUpdate(error) {
@@ -3022,13 +3104,6 @@ function documentStoragePath(value) {
   return raw.replace(/^\/+/, '');
 }
 
-async function signedDocumentUrl(value) {
-  const path = documentStoragePath(value);
-  if (!path) return '';
-  const { data } = await db.storage.from('documents').createSignedUrl(path, 60 * 60);
-  return data?.signedUrl || '';
-}
-
 function staffPhotoPath(value) {
   if (!value) return '';
   const raw = String(value).split('?')[0];
@@ -3227,94 +3302,321 @@ async function removeHolidayPeriod(staffId, index) {
 window.addHolidayPeriod = addHolidayPeriod;
 window.removeHolidayPeriod = removeHolidayPeriod;
 
+function safeFileName(name) {
+  const base = String(name || 'file').split(/[/\\]/).pop();
+  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 80);
+  return cleaned || 'file';
+}
+
+function docTypeLabel(type) {
+  const labels = {
+    contract: 'Contract',
+    written_statement: 'Written statement',
+    other: 'Other',
+    right_to_work: 'Right to Work',
+    handbook: 'Handbook',
+    policy: 'Policy',
+    written_statement_template: 'Written statement template',
+    p45: 'P45',
+    photo_id: 'Photo ID'
+  };
+  return labels[String(type || '').trim().toLowerCase()] || type || 'Document';
+}
+
+function profileDocumentsHtml(docs, options) {
+  if (!docs || !docs.length) return '<p style="color:#94a3b8;">No documents</p>';
+  const allowUnshare = !!(options && options.allowUnshare);
+  return docs.map((doc) => {
+    const name = doc.title || doc.file_name || docTypeLabel(doc.type);
+    let status = 'On file only';
+    if (doc.shared_with_staff) {
+      const shared = doc.shared_at ? `Shared ${formatStamp(doc.shared_at)}` : 'Shared';
+      const opened = doc.first_opened_at ? `Opened ${formatStamp(doc.first_opened_at)}` : 'Not opened yet';
+      status = `${shared} · ${opened}`;
+    }
+    const unshare = allowUnshare && doc.shared_with_staff
+      ? ` <button type="button" data-unshare-doc="${esc(doc.id)}" style="font-size:0.8rem;">Unshare</button>`
+      : '';
+    return `<div style="margin:0.45rem 0;">
+      <button type="button" data-doc-open="${esc(doc.file_url || '')}" style="background:transparent; color:#2563eb; border:none; padding:0; text-align:left;">${esc(name)}</button>
+      <span style="color:#64748b; font-size:0.85rem;"> · ${esc(docTypeLabel(doc.type))} · ${esc(status)}</span>${unshare}
+    </div>`;
+  }).join('');
+}
+
+function bindDocumentOpenButtons(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-doc-open]').forEach((btn) => {
+    btn.onclick = async () => {
+      const stored = documentStoragePath(btn.getAttribute('data-doc-open'));
+      const signed = await db.storage.from('documents').createSignedUrl(stored, 60 * 60);
+      if (signed.error || !signed.data || !signed.data.signedUrl) {
+        return alert((signed.error && signed.error.message) || 'Could not open this file');
+      }
+      window.open(signed.data.signedUrl, '_blank', 'noopener');
+    };
+  });
+}
+
+async function emailDocumentNotice(staffIds, title, kind, documentId) {
+  const ids = staffIds || [];
+  const failures = [];
+  for (const staffId of ids) {
+    try {
+      await sendEmail({
+        action: 'document-shared',
+        staff_id: staffId,
+        title: title || 'A document',
+        kind: kind || 'personal',
+        document_id: documentId
+      });
+    } catch (err) {
+      failures.push(err.message || 'Email failed');
+    }
+  }
+  if (!failures.length) return ' Email sent.';
+  if (failures.length === ids.length) return ' The document is shared, but the email was not sent: ' + failures[0];
+  return ' The document is shared, but the email was not sent to everyone: ' + failures[0];
+}
+
+async function submitSharedStaffDocument(input) {
+  const type = String(input.type || '').trim().toLowerCase();
+  if (!['contract', 'written_statement', 'other'].includes(type)) return { error: 'That type cannot be shared' };
+  if (!input.file) return { error: 'Choose a file' };
+  const ok = await appConfirm(`Share ${input.file.name} with ${input.staffName}? Only they will see it.`);
+  if (!ok) return { cancelled: true };
+  const path = `${input.ownerId}/${input.staffId}/${type}-${Date.now()}-${safeFileName(input.file.name)}`;
+  const up = await db.storage.from('documents').upload(path, input.file);
+  if (up.error) return { error: up.error.message || 'Could not store the file' };
+  const saved = await db.from('documents').insert({
+    owner_id: input.ownerId,
+    staff_id: input.staffId,
+    type,
+    file_url: path,
+    file_name: input.file.name,
+    title: input.title || null,
+    shared_with_staff: true,
+    shared_at: new Date().toISOString(),
+    shared_by: input.sharedBy || null
+  }).select('id').single();
+  if (saved.error) return { error: saved.error.message || 'Could not save the document' };
+  let extra = '';
+  if (input.emailNotice) extra = await emailDocumentNotice([input.staffId], input.title || input.file.name, 'personal', saved.data.id);
+  return { ok: true, message: `Shared with ${input.staffName}.` + extra };
+}
+
+async function unshareStaffDocument(docId, staffId) {
+  if (!(await appConfirm('Stop sharing this document? It stays on file. They will no longer see it in the portal.'))) return;
+  const saved = await db.from('documents').update({ shared_with_staff: false }).eq('id', docId).eq('staff_id', staffId).eq('owner_id', currentUser.id);
+  if (saved.error) return alert(saved.error.message);
+  openEmployeeProfile(staffId);
+}
+
+async function submitPrivateStaffDocument(input) {
+  if (!input.file) return { error: 'Choose a file' };
+  const type = String(input.type || 'other').trim().toLowerCase();
+  const path = `${input.ownerId}/${input.staffId}/${type}-${Date.now()}-${safeFileName(input.file.name)}`;
+  const up = await db.storage.from('documents').upload(path, input.file);
+  if (up.error) return { error: up.error.message || 'Could not store the file' };
+  const saved = await db.from('documents').insert({
+    owner_id: input.ownerId,
+    staff_id: input.staffId,
+    type,
+    file_url: path,
+    file_name: input.file.name
+  });
+  if (saved.error) return { error: saved.error.message || 'Could not save the document' };
+  return { ok: true, message: 'Kept on file. It is not in the employee portal.' };
+}
+window.submitSharedStaffDocument = submitSharedStaffDocument;
+window.submitPrivateStaffDocument = submitPrivateStaffDocument;
+
 async function loadStatutory() {
   const tab = document.getElementById('statutory-tab');
   if (!tab) return;
-  const { data: docs } = await db.from('statutory_docs').select('*').eq('owner_id', currentUser.id);
-  const wop = docs?.find(d => d.doc_type === 'written_statement');
-  const handbook = docs?.find(d => d.doc_type === 'handbook');
-  const { data: staff } = await db.from('staff').select('id, name, starter_form_completed, statutory_received').eq('owner_id', currentUser.id);
-  tab.innerHTML = `
-    <h3>Statutory documents</h3>
-    <p style="color:#64748b;">Upload once, then attach or email to staff.</p>
-    <div style="display:flex; gap:1rem; flex-wrap:wrap; margin:1rem 0;">
-      <div style="flex:1; min-width:240px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
-        <strong>Written Statement of Particulars</strong>
-        <p style="font-size:0.85rem; color:#64748b;">${wop ? 'Uploaded' : 'Not yet uploaded'}</p>
-        <p id="statutory-wop-link" style="font-size:0.85rem; margin:0.25rem 0;"></p>
-        <input type="file" id="upload-wop" accept=".pdf" style="margin:0.5rem 0;">
-        <button type="button" onclick="uploadStatutory('written_statement')">Upload</button>
-      </div>
-      <div style="flex:1; min-width:240px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
-        <strong>Employee Handbook</strong>
-        <p style="font-size:0.85rem; color:#64748b;">${handbook ? 'Uploaded' : 'Not yet uploaded'}</p>
-        <p id="statutory-handbook-link" style="font-size:0.85rem; margin:0.25rem 0;"></p>
-        <input type="file" id="upload-handbook" accept=".pdf" style="margin:0.5rem 0;">
-        <button type="button" onclick="uploadStatutory('handbook')">Upload</button>
-      </div>
-    </div>
-    <h4>Staff</h4>
-    <div id="statutory-staff-list">
-      ${(staff || []).map(s => `
-        <div style="display:flex; align-items:center; gap:1rem; padding:0.85rem 0.5rem; border-bottom:1px solid #e2e8f0; margin-bottom:0.25rem;">
-          <input type="checkbox" class="stat-staff" value="${s.id}" style="width:22px; height:22px; accent-color:#0f172a;">
-          <span style="font-size:1rem;">${s.name}</span>
-          <span style="margin-left:auto; font-size:0.8rem; color:${s.statutory_received ? '#16a34a' : '#94a3b8'};">
-            ${s.statutory_received ? 'Documents received' : '—'}
-          </span>
-        </div>
-      `).join('')}
-    </div>
-    <div style="margin-top:1rem;">
-      <button type="button" onclick="attachStatutory()">Attach to selected profiles</button>
-      <button type="button" onclick="emailStatutory()" style="margin-left:0.5rem;">Email to selected</button>
+  const { data: staff, error } = await db.from('staff').select('id, name, archived').eq('owner_id', currentUser.id).order('name');
+  if (error) {
+    tab.innerHTML = `<p style="color:#dc2626;">${esc(error.message || 'Could not load staff')}</p>`;
+    return;
+  }
+  await renderTeamDocuments(tab, {
+    ownerId: currentUser.id,
+    staff: staff || [],
+    canArchive: true,
+    canUnshare: true,
+    reload: loadStatutory
+  });
+}
+
+async function renderTeamDocuments(host, options) {
+  if (!host) return;
+  const ownerId = options.ownerId;
+  const staff = options.staff || [];
+  const active = staff.filter((person) => !person.archived);
+  const names = {};
+  staff.forEach((person) => { names[person.id] = person.name; });
+  const docs = await db.from('team_documents').select('*').eq('owner_id', ownerId).order('uploaded_at', { ascending: false });
+  const receipts = await db.from('team_document_receipts').select('team_document_id, staff_id, shared_at, first_opened_at').eq('owner_id', ownerId);
+  if (docs.error || receipts.error) {
+    const messages = [docs.error, receipts.error].filter(Boolean).map((err) => err.message || 'Could not load documents');
+    host.innerHTML = `<h3>Team documents</h3>${messages.map((msg) => `<p style="color:#b45309;">${esc(msg)}</p>`).join('')}`;
+    return;
+  }
+  const byDoc = {};
+  (receipts.data || []).forEach((row) => {
+    if (!byDoc[row.team_document_id]) byDoc[row.team_document_id] = [];
+    byDoc[row.team_document_id].push(row);
+  });
+  const rows = docs.data || [];
+  const ordered = rows.filter((doc) => !doc.archived_at).concat(rows.filter((doc) => doc.archived_at));
+  host.innerHTML = `
+    <h3>Team documents</h3>
+    <p style="color:#64748b; max-width:640px;">Upload a handbook or policy here. Nothing is shared until you choose the staff. Uploading again adds a new copy. Archive the old one when staff should stop seeing it. A contract for one person is shared from that employee's profile.</p>
+    <form id="team-doc-upload" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:end; margin:1rem 0;">
+      <label>Title<br><input id="team-doc-title" required style="padding:0.4rem;"></label>
+      <label>Type<br>
+        <select id="team-doc-type" style="padding:0.4rem;">
+          <option value="handbook">Handbook</option>
+          <option value="policy">Policy</option>
+          <option value="written_statement_template">Written statement template</option>
+          <option value="other">Other</option>
+        </select>
+      </label>
+      <input id="team-doc-file" type="file" required>
+      <button type="submit">Upload</button>
+    </form>
+    <div id="team-doc-list">
+      ${ordered.map((doc) => teamDocumentCard(doc, byDoc[doc.id] || [], active, names, options.canArchive, options.canUnshare)).join('') || '<p style="color:#94a3b8;">No team documents yet.</p>'}
     </div>
   `;
-  if (wop?.file_path) fillSignedLink('statutory-wop-link', wop.file_path, 'Download written statement');
-  if (handbook?.file_path) fillSignedLink('statutory-handbook-link', handbook.file_path, 'Download handbook');
+  const form = document.getElementById('team-doc-upload');
+  if (form) form.onsubmit = (e) => uploadTeamDocument(e, ownerId, options.reload);
+  host.querySelectorAll('[data-team-doc]').forEach((card) => {
+    const id = card.getAttribute('data-team-doc');
+    const doc = rows.find((row) => String(row.id) === String(id));
+    if (!doc) return;
+    const open = card.querySelector('[data-open-team]');
+    if (open) open.onclick = async () => {
+      const signed = await db.storage.from('documents').createSignedUrl(doc.file_path, 60 * 60);
+      if (signed.error || !signed.data || !signed.data.signedUrl) {
+        return alert((signed.error && signed.error.message) || 'Could not open this file');
+      }
+      window.open(signed.data.signedUrl, '_blank', 'noopener');
+    };
+    const all = card.querySelector('[data-team-all]');
+    if (all) all.onchange = () => {
+      card.querySelectorAll('[data-team-staff]').forEach((box) => { box.checked = all.checked; });
+    };
+    const selected = card.querySelector('[data-share-selected]');
+    if (selected) selected.onclick = () => {
+      const ids = [...card.querySelectorAll('[data-team-staff]:checked')].map((box) => box.value);
+      shareTeamDocument(doc, ids, card.querySelector('[data-email-notice]')?.checked, ownerId, options.reload);
+    };
+    const missing = card.querySelector('[data-share-missing]');
+    if (missing) missing.onclick = () => {
+      const ids = missingStaffIds(doc, byDoc[doc.id] || [], active);
+      if (!ids.length) return alert('Everyone already has this.');
+      shareTeamDocument(doc, ids, card.querySelector('[data-email-notice]')?.checked, ownerId, options.reload);
+    };
+    const archive = card.querySelector('[data-archive-team]');
+    if (archive) archive.onclick = () => archiveTeamDocument(doc, ownerId, options.reload);
+    card.querySelectorAll('[data-unshare-staff]').forEach((btn) => {
+      btn.onclick = () => unshareTeamReceipt(doc, btn.getAttribute('data-unshare-staff'), ownerId, options.reload);
+    });
+  });
+}
+window.renderTeamDocuments = renderTeamDocuments;
+
+function missingStaffIds(doc, got, active) {
+  const have = new Set((got || []).map((row) => String(row.staff_id)));
+  return (active || []).filter((person) => !have.has(String(person.id))).map((person) => person.id);
 }
 
-async function fillSignedLink(elementId, path, label) {
-  const el = document.getElementById(elementId);
-  if (!el) return;
-  const url = await signedDocumentUrl(path);
-  el.innerHTML = url
-    ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(label)}</a>`
-    : '<span style="color:#b45309;">Could not open this file</span>';
+function teamDocumentCard(doc, got, active, names, canArchive, canUnshare) {
+  const archived = !!doc.archived_at;
+  const missing = missingStaffIds(doc, got, active);
+  const who = got.length
+    ? got.map((row) => {
+      const opened = row.first_opened_at ? `Opened ${formatStamp(row.first_opened_at)}` : 'Not opened yet';
+      const unshare = canUnshare
+        ? ` <button type="button" data-unshare-staff="${esc(row.staff_id)}" style="font-size:0.8rem;">Unshare</button>`
+        : '';
+      return `<div>${esc(names[row.staff_id] || 'Employee')} · ${esc(opened)}${unshare}</div>`;
+    }).join('')
+    : '<div style="color:#94a3b8;">Not shared yet</div>';
+  const checklist = !archived && missing.length
+    ? `<label style="display:block; margin-top:0.6rem;"><input type="checkbox" data-team-all> Select all</label>
+      ${missing.map((id) => `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" data-team-staff value="${esc(id)}"> ${esc(names[id] || 'Employee')}</label>`).join('')}
+      <button type="button" data-share-selected style="margin-top:0.5rem;">Share with selected staff</button>`
+    : '';
+  return `<article data-team-doc="${esc(doc.id)}" style="border:1px solid #e2e8f0; border-radius:8px; padding:1rem; margin:0 0 1rem; max-width:640px;">
+    <strong>${esc(doc.title || 'Document')}</strong>
+    <span style="color:#64748b; font-size:0.85rem;"> · ${esc(docTypeLabel(doc.doc_type))}${archived ? ' · Archived' : ''}</span>
+    <div style="margin:0.35rem 0;"><button type="button" data-open-team style="background:transparent; color:#2563eb; border:none; padding:0;">Open</button></div>
+    <div style="font-size:0.9rem;">${who}</div>
+    ${archived ? '<p style="color:#64748b; font-size:0.85rem;">Staff no longer see this. The record of who had it stays.</p>' : ''}
+    ${checklist}
+    ${archived ? '' : `<div style="margin-top:0.5rem;"><button type="button" data-share-missing>Share with staff who don't have it yet</button></div>
+      <label style="display:block; margin-top:0.5rem; font-size:0.9rem;"><input type="checkbox" data-email-notice> Also email a notice</label>`}
+    ${canArchive && !archived ? '<button type="button" data-archive-team style="margin-top:0.6rem; background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>' : ''}
+  </article>`;
 }
 
-async function uploadStatutory(type) {
-  const input = document.getElementById(type === 'written_statement' ? 'upload-wop' : 'upload-handbook');
-  const file = input?.files[0];
-  if (!file) return alert('Choose a PDF first');
-  const path = `${currentUser.id}/${type}-${Date.now()}.pdf`;
-  const { error } = await db.storage.from('documents').upload(path, file);
-  if (error) return alert(error.message);
-  await db.from('statutory_docs').upsert({
-    owner_id: currentUser.id,
+async function uploadTeamDocument(e, ownerId, reload) {
+  e.preventDefault();
+  const title = document.getElementById('team-doc-title').value.trim();
+  const type = document.getElementById('team-doc-type').value;
+  const file = document.getElementById('team-doc-file').files[0];
+  if (!title || !file) return alert('Add a title and a file');
+  if (!['handbook', 'policy', 'written_statement_template', 'other'].includes(type)) return alert('Choose a team document type');
+  const path = `${ownerId}/team/${type}-${Date.now()}-${safeFileName(file.name)}`;
+  const up = await db.storage.from('documents').upload(path, file);
+  if (up.error) return alert(up.error.message || 'Could not store the file');
+  const saved = await db.from('team_documents').insert({
+    owner_id: ownerId,
+    title,
     doc_type: type,
     file_path: path,
-    uploaded_at: new Date().toISOString()
-  }, { onConflict: 'owner_id,doc_type' });
-  alert('Uploaded');
-  loadStatutory();
+    uploaded_by: currentUser && currentUser.id
+  });
+  if (saved.error) return alert(saved.error.message || 'Could not save the document');
+  alert('Uploaded. It is not shared until you choose the staff.');
+  if (reload) reload();
 }
 
-async function attachStatutory() {
-  const ids = [...document.querySelectorAll('.stat-staff:checked')].map(c => c.value);
-  if (!ids.length) return alert('Select at least one staff member');
-  await db.from('staff').update({ statutory_received: true, statutory_received_at: new Date().toISOString() }).in('id', ids);
-  alert('Marked as received on selected profiles');
-  loadStatutory();
+async function shareTeamDocument(doc, staffIds, emailNotice, ownerId, reload) {
+  if (!staffIds.length) return alert('Select at least one employee');
+  const title = doc.title || 'this document';
+  if (!(await appConfirm(`Share ${title} with ${staffIds.length} staff?`))) return;
+  const rows = staffIds.map((id) => ({
+    team_document_id: doc.id,
+    staff_id: id,
+    owner_id: ownerId
+  }));
+  const saved = await db.from('team_document_receipts').upsert(rows, {
+    onConflict: 'team_document_id,staff_id',
+    ignoreDuplicates: true
+  });
+  if (saved.error) return alert(saved.error.message || 'Could not share');
+  let extra = '';
+  if (emailNotice) extra = await emailDocumentNotice(staffIds, title, 'team', doc.id);
+  alert(`Shared with ${staffIds.length} staff.` + extra);
+  if (reload) reload();
 }
 
-async function emailStatutory() {
-  const ids = [...document.querySelectorAll('.stat-staff:checked')].map(c => c.value);
-  if (!ids.length) return alert('Select at least one staff member');
-  // Placeholder – real email via Edge Function can be added later
-  await db.from('staff').update({ statutory_received: true, statutory_received_at: new Date().toISOString() }).in('id', ids);
-  alert('Marked as emailed (confirmation recorded). Actual email sending can be wired to Resend next.');
-  loadStatutory();
+async function unshareTeamReceipt(doc, staffId, ownerId, reload) {
+  const title = doc.title || 'this document';
+  if (!(await appConfirm(`Stop sharing ${title} with this employee?`))) return;
+  const saved = await db.from('team_document_receipts').delete().eq('team_document_id', doc.id).eq('staff_id', staffId).eq('owner_id', ownerId);
+  if (saved.error) return alert(saved.error.message);
+  if (reload) reload();
+}
+
+async function archiveTeamDocument(doc, ownerId, reload) {
+  if (!(await appConfirm('Archive this document? Staff will no longer see it. The record of who had it stays.'))) return;
+  const saved = await db.from('team_documents').update({ archived_at: new Date().toISOString() }).eq('id', doc.id).eq('owner_id', ownerId);
+  if (saved.error) return alert(saved.error.message || 'Could not archive');
+  if (reload) reload();
 }
 
 async function loadSettings() {
@@ -3732,17 +4034,7 @@ async function openEmployeeProfile(staffId) {
   const [first = '', ...rest] = (staff.name || '').split(' ');
   const last = rest.join(' ');
   const tab = document.getElementById('staff-tab');
-
-  // Build documents list with signed URLs
-  let docsHtml = '<p>No documents</p>';
-  if (docs && docs.length) {
-    const items = [];
-    for (const d of docs) {
-      const url = await signedDocumentUrl(d.file_url);
-      items.push(`<div style="margin:0.5rem 0;"><a href="${esc(url || '#')}" target="_blank" rel="noopener">${esc(d.file_name || d.type)}</a> (${esc(d.type)})</div>`);
-    }
-    docsHtml = items.join('');
-  }
+  const docsHtml = profileDocumentsHtml(docs, { allowUnshare: true });
 
   const photoSrc = await staffPhotoSrc(staff.photo_url);
   tab.innerHTML = `
@@ -3750,7 +4042,7 @@ async function openEmployeeProfile(staffId) {
     <h2 style="text-align:left; margin:0 0 1.5rem;">${staff.name}</h2>
     ${photoSrc ? `<img src="${esc(photoSrc)}" alt="" style="width:72px;height:72px;border-radius:50%;object-fit:cover;margin-bottom:1rem;">` : ''}
     ${staff.starter_form_completed ? '<p style="color:#16a34a;">Starter form completed</p>' : '<p style="color:#d97706;">Starter form not yet submitted</p>'}
-    ${staff.statutory_received ? '<p style="color:#16a34a;">Statutory documents received</p>' : '<p style="color:#94a3b8;">Statutory documents not yet sent</p>'}
+    ${staff.statutory_received ? '<p style="color:#16a34a;">Documents received</p>' : ''}
     <label style="display:block; margin:0.75rem 0;">Worker type
       <select id="worker-type-${staffId}" style="margin-left:0.5rem;" onchange="saveWorkerType('${staffId}')"></select>
     </label>
@@ -3783,15 +4075,68 @@ async function openEmployeeProfile(staffId) {
     ${staff.starter_form_completed ? renderStarterFormMirror(staff.starter_form_data, staff.starter_form_completed_at) : ''}
     <h4 style="margin-top:2rem;">Documents</h4>
     <div id="docs-list">${docsHtml}</div>
-    <form id="upload-doc" style="margin-top:1rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
-      <select id="doc-type"><option value="right_to_work">Right to Work</option><option value="contract">Contract</option><option value="other">Other</option></select>
-      <input type="file" id="doc-file" required>
-      <button type="submit">Upload Document</button>
+    <h4 style="margin-top:1.25rem;">Share a document with ${esc(staff.name)}</h4>
+    <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Only ${esc(staff.name)} will see this in their portal.</p>
+    <form id="share-doc" style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
+      <select id="share-doc-type">
+        <option value="contract">Contract</option>
+        <option value="written_statement">Written statement</option>
+        <option value="other">Other</option>
+      </select>
+      <input id="share-doc-title" placeholder="Title (optional)">
+      <input id="share-doc-file" type="file" required>
+      <label style="font-size:0.9rem;"><input type="checkbox" id="share-doc-email"> Also email a notice</label>
+      <button type="submit">Share a document with ${esc(staff.name)}</button>
+    </form>
+    <h4 style="margin-top:1.25rem;">Keep on file (not shared)</h4>
+    <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Stays with the business. Right to Work is never shown in the employee portal.</p>
+    <form id="keep-doc" style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
+      <select id="keep-doc-type">
+        <option value="right_to_work">Right to Work</option>
+        <option value="contract">Contract</option>
+        <option value="other">Other</option>
+      </select>
+      <input id="keep-doc-file" type="file" required>
+      <button type="submit">Keep on file</button>
     </form>
   `;
   document.getElementById('edit-profile').onsubmit = (e) => saveProfile(e, staffId);
   setWorkerTypeSelect(staffId, staff.worker_type);
-  document.getElementById('upload-doc').onsubmit = (e) => uploadDocument(e, staffId);
+  bindDocumentOpenButtons(tab);
+  tab.querySelectorAll('[data-unshare-doc]').forEach((btn) => {
+    btn.onclick = () => unshareStaffDocument(btn.getAttribute('data-unshare-doc'), staffId);
+  });
+  document.getElementById('share-doc').onsubmit = async (e) => {
+    e.preventDefault();
+    const file = document.getElementById('share-doc-file').files[0];
+    const result = await submitSharedStaffDocument({
+      staffId,
+      staffName: staff.name,
+      ownerId: currentUser.id,
+      type: document.getElementById('share-doc-type').value,
+      title: document.getElementById('share-doc-title').value.trim(),
+      file,
+      emailNotice: document.getElementById('share-doc-email').checked,
+      sharedBy: currentUser.id
+    });
+    if (!result || result.cancelled) return;
+    if (result.error) return alert(result.error);
+    alert(result.message);
+    openEmployeeProfile(staffId);
+  };
+  document.getElementById('keep-doc').onsubmit = async (e) => {
+    e.preventDefault();
+    const file = document.getElementById('keep-doc-file').files[0];
+    const result = await submitPrivateStaffDocument({
+      staffId,
+      ownerId: currentUser.id,
+      type: document.getElementById('keep-doc-type').value,
+      file
+    });
+    if (result.error) return alert(result.error);
+    alert(result.message);
+    openEmployeeProfile(staffId);
+  };
   document.getElementById('show-pin-btn').onclick = () => {
     const input = document.getElementById('edit-pin');
     const showing = input.type === 'text';
@@ -3919,25 +4264,6 @@ async function saveProfile(e, staffId) {
   }
   await recordPayRate(staffId, updates.hourly_rate, previous, updates.starter_form_data.agreed_start_date);
   alert('Saved.' + holidayNote);
-  openEmployeeProfile(staffId);
-}
-
-async function uploadDocument(e, staffId) {
-  e.preventDefault();
-  const file = document.getElementById('doc-file').files[0];
-  const type = document.getElementById('doc-type').value;
-  if (!file) return;
-  const path = `${currentUser.id}/${staffId}/${type}-${Date.now()}-${file.name}`;
-  const { error: upErr } = await db.storage.from('documents').upload(path, file);
-  if (upErr) return alert(upErr.message);
-  // Store the storage path (not a public URL) so we can create signed URLs later
-  await db.from('documents').insert({
-    owner_id: currentUser.id,
-    staff_id: staffId,
-    type,
-    file_url: path,
-    file_name: file.name
-  });
   openEmployeeProfile(staffId);
 }
 

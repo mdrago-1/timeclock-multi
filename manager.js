@@ -269,8 +269,10 @@ async function editManagerStaff(id) {
       <label>Photo<br><input id="mgr-photo" type="file" accept="image/*"></label>
       <button type="submit">Save</button>
     </form>
+    <div id="manager-staff-docs"></div>
   `;
   document.getElementById('manager-edit-form').onsubmit = (e) => saveManagerStaff(e, s.id);
+  if (managerPerm('documents')) fillManagerStaffDocuments(s);
 }
 
 async function saveManagerStaff(e, id) {
@@ -695,104 +697,69 @@ async function renderManagerDocuments() {
     body.innerHTML = `<p style="color:#dc2626;">${esc(error.message)}</p>`;
     return;
   }
+  await renderTeamDocuments(body, {
+    ownerId: managerOwnerId(),
+    staff: managerStaff.map((person) => ({ id: person.id, name: person.name, archived: false })),
+    canArchive: false,
+    canUnshare: false,
+    reload: renderManagerDocuments
+  });
+}
+
+function managerDocumentsOpen() {
+  const access = typeof managerPlanAccess === 'function' ? managerPlanAccess(managerBusiness) : null;
+  if (access && !access.subscription) return false;
+  return true;
+}
+
+async function fillManagerStaffDocuments(staff) {
+  const host = document.getElementById('manager-staff-docs');
+  if (!host || !managerPerm('documents')) return;
   const ownerId = managerOwnerId();
-  const docs = await db.from('documents').select('id, staff_id, type, file_name, file_url, uploaded_at').eq('owner_id', ownerId).order('uploaded_at', { ascending: false });
-  const statutory = await db.from('statutory_docs').select('doc_type, file_path, uploaded_at').eq('owner_id', ownerId);
-  const names = {};
-  managerStaff.forEach((s) => { names[s.id] = s.name; });
-  const visibleDocs = (docs.data || []).filter(managerDocAllowed);
-  const wop = (statutory.data || []).find((d) => d.doc_type === 'written_statement');
-  const handbook = (statutory.data || []).find((d) => d.doc_type === 'handbook');
-  body.innerHTML = `
-    <h3>Documents</h3>
-    <p style="color:#64748b; font-size:0.9rem;">Contract, written statement, handbook, and other only. Starter forms, P45s, and photo ID stay with the owner.</p>
-    <div style="display:flex; gap:1rem; flex-wrap:wrap; margin:1rem 0;">
-      <div style="flex:1; min-width:220px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
-        <strong>Written statement</strong>
-        <p style="font-size:0.85rem; color:#64748b;">${wop ? 'Uploaded' : 'Not yet uploaded'}</p>
-        <p id="mgr-wop-link" style="font-size:0.85rem;"></p>
-        <input id="mgr-wop" type="file" accept=".pdf">
-        <button type="button" id="mgr-wop-btn">Upload</button>
-      </div>
-      <div style="flex:1; min-width:220px; border:1px solid #e2e8f0; border-radius:8px; padding:1rem;">
-        <strong>Handbook</strong>
-        <p style="font-size:0.85rem; color:#64748b;">${handbook ? 'Uploaded' : 'Not yet uploaded'}</p>
-        <p id="mgr-handbook-link" style="font-size:0.85rem;"></p>
-        <input id="mgr-handbook" type="file" accept=".pdf">
-        <button type="button" id="mgr-handbook-btn">Upload</button>
-      </div>
-    </div>
-    <form id="manager-doc-form" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:end; margin-bottom:1rem;">
-      <label>Employee<br>
-        <select id="mgr-doc-staff">${managerStaff.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select>
-      </label>
-      <label>Type<br>
-        <select id="mgr-doc-type">
+  const listed = await db.from('documents').select('*').eq('owner_id', ownerId).eq('staff_id', staff.id).order('uploaded_at', { ascending: false });
+  const visible = (listed.data || []).filter(managerDocAllowed);
+  const canShare = managerDocumentsOpen();
+  host.innerHTML = `
+    <h4 style="margin-top:1.5rem;">Documents</h4>
+    ${listed.error ? `<p style="color:#b45309;">${esc(listed.error.message || 'Could not load documents')}</p>` : (typeof profileDocumentsHtml === 'function' ? profileDocumentsHtml(visible) : '')}
+    ${canShare ? `
+      <h4 style="margin-top:1rem;">Share a document with ${esc(staff.name)}</h4>
+      <p style="color:#64748b; font-size:0.9rem;">Only ${esc(staff.name)} will see this in their portal. Right to work, P45, and photo ID cannot be shared.</p>
+      <form id="manager-share-doc" style="display:flex; flex-direction:column; gap:0.5rem; max-width:420px;">
+        <select id="mgr-share-type">
           <option value="contract">Contract</option>
           <option value="written_statement">Written statement</option>
-          <option value="handbook">Handbook</option>
           <option value="other">Other</option>
         </select>
-      </label>
-      <input id="mgr-doc-file" type="file" required>
-      <button type="submit">Upload</button>
-    </form>
-    <div id="manager-doc-list">
-      ${visibleDocs.map((doc) => `<div style="padding:0.45rem 0; border-bottom:1px solid #f1f5f9;">${esc(names[doc.staff_id] || 'Employee')} · ${esc(doc.type)} · <a href="#" data-doc-path="${esc(doc.file_url || '')}">${esc(doc.file_name || 'Open')}</a></div>`).join('') || '<p style="color:#94a3b8;">No documents you can see.</p>'}
-    </div>
+        <input id="mgr-share-title" placeholder="Title (optional)">
+        <input id="mgr-share-file" type="file" required>
+        <label style="font-size:0.9rem;"><input type="checkbox" id="mgr-share-email"> Also email a notice</label>
+        <button type="submit">Share a document with ${esc(staff.name)}</button>
+      </form>
+    ` : '<p style="color:#64748b; font-size:0.9rem;">Sharing new documents is included with the monthly plan. Documents already shared stay in the employee portal.</p>'}
   `;
-  if (wop?.file_path) fillSignedLink('mgr-wop-link', wop.file_path, 'Download written statement');
-  if (handbook?.file_path) fillSignedLink('mgr-handbook-link', handbook.file_path, 'Download handbook');
-  body.querySelectorAll('[data-doc-path]').forEach((link) => {
-    const path = link.getAttribute('data-doc-path');
-    link.onclick = async (event) => {
-      event.preventDefault();
-      const url = await signedDocumentUrl(path);
-      if (!url) return alert('Could not open this file');
-      window.open(url, '_blank', 'noopener');
-    };
-  });
-  document.getElementById('mgr-wop-btn').onclick = () => uploadManagerStatutory('written_statement', 'mgr-wop');
-  document.getElementById('mgr-handbook-btn').onclick = () => uploadManagerStatutory('handbook', 'mgr-handbook');
-  document.getElementById('manager-doc-form').onsubmit = uploadManagerDocument;
-}
-
-async function uploadManagerStatutory(type, inputId) {
-  const file = document.getElementById(inputId).files[0];
-  if (!file) return alert('Choose a PDF first');
-  const ownerId = managerOwnerId();
-  const path = `${ownerId}/${type}-${Date.now()}.pdf`;
-  const up = await db.storage.from('documents').upload(path, file);
-  if (up.error) return alert(up.error.message || 'Could not store the file');
-  const saved = await db.from('statutory_docs').upsert({
-    owner_id: ownerId,
-    doc_type: type,
-    file_path: path,
-    uploaded_at: new Date().toISOString()
-  }, { onConflict: 'owner_id,doc_type' });
-  if (saved.error) return alert(saved.error.message || 'Could not save the document');
-  await renderManagerDocuments();
-}
-
-async function uploadManagerDocument(e) {
-  e.preventDefault();
-  const file = document.getElementById('mgr-doc-file').files[0];
-  const staffId = document.getElementById('mgr-doc-staff').value;
-  const type = document.getElementById('mgr-doc-type').value;
-  if (!file || !staffId) return alert('Choose an employee and a file');
-  const ownerId = managerOwnerId();
-  const path = `${ownerId}/${staffId}/${type}-${Date.now()}-${file.name}`;
-  const up = await db.storage.from('documents').upload(path, file);
-  if (up.error) return alert(up.error.message || 'Could not store the file');
-  const saved = await db.from('documents').insert({
-    owner_id: ownerId,
-    staff_id: staffId,
-    type,
-    file_name: file.name,
-    file_url: path
-  });
-  if (saved.error) return alert(saved.error.message || 'Could not save the document');
-  await renderManagerDocuments();
+  if (typeof bindDocumentOpenButtons === 'function') bindDocumentOpenButtons(host);
+  const form = document.getElementById('manager-share-doc');
+  if (!form) return;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const file = document.getElementById('mgr-share-file').files[0];
+    const result = await submitSharedStaffDocument({
+      staffId: staff.id,
+      staffName: staff.name,
+      ownerId,
+      type: document.getElementById('mgr-share-type').value,
+      title: document.getElementById('mgr-share-title').value.trim(),
+      file,
+      emailNotice: document.getElementById('mgr-share-email').checked,
+      sharedBy: currentUser && currentUser.id
+    });
+    if (!result || result.cancelled) return;
+    if (result.error) return alert(result.error);
+    alert(result.message);
+    await renderManagerEmployees();
+    editManagerStaff(staff.id);
+  };
 }
 
 async function renderManagerKeypad() {
@@ -811,7 +778,7 @@ async function renderManagerKeypad() {
 function managerDocAllowed(doc) {
   const type = String(doc.type || '').trim().toLowerCase();
   if (!['contract', 'other', 'written_statement', 'handbook'].includes(type)) return false;
-  const blob = `${doc.type || ''} ${doc.file_url || ''} ${doc.file_name || ''}`.toLowerCase();
+  const blob = `${doc.type || ''} ${doc.file_url || ''} ${doc.file_name || ''} ${doc.title || ''}`.toLowerCase();
   return !/(p45|photo[_-]?id|passport|right[_-]?to[_-]?work|share[_-]?code|(^|[^a-z])rtw([^a-z]|$))/.test(blob);
 }
 
