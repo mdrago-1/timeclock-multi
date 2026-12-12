@@ -188,6 +188,11 @@ function openManagerSection(name) {
 }
 window.openManagerSection = openManagerSection;
 
+function setManagerDashboardWeekOffset(value) {
+  managerDashboardWeekOffset = value;
+}
+window.setManagerDashboardWeekOffset = setManagerDashboardWeekOffset;
+
 async function renderManagerDashboard() {
   const body = document.getElementById('manager-body');
   if (!body || typeof renderDashboard !== 'function') return;
@@ -195,12 +200,13 @@ async function renderManagerDashboard() {
   renderDashboard(body, {
     mode: 'manager',
     ownerId: managerOwnerId(),
-    weekOffset: window.managerDashboardWeekOffset || managerDashboardWeekOffset,
+    weekOffset: managerDashboardWeekOffset,
     canSchedule: managerPerm('schedule'),
     canPay: managerPerm('pay'),
     canHoliday: managerPerm('holiday'),
     canEmployees: managerPerm('employees'),
     canDocuments: managerPerm('documents'),
+    canTimesheets: managerPerm('timesheets'),
     subscription: !access || !!access.subscription
   });
 }

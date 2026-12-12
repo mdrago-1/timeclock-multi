@@ -3822,10 +3822,10 @@ async function loadSettings() {
       New holiday requests
     </label>
     <h3 style="margin-top:1.5rem;">Shop keypad geofence</h3>
-    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">This setting is only for the shop keypad.</p>
+    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">This setting is only for the shop keypad. Phone clock-in has its own setting below.</p>
     <label style="display:flex; align-items:center; gap:0.5rem; margin:0.5rem 0 0.75rem;">
       <input type="checkbox" id="geofence-enabled" ${profile?.geofence_enabled ? 'checked' : ''} onchange="saveGeofence()">
-      Geofencing (When off this allows remote clocking in and out)
+      Only allow the shop tablet to clock in near the workplace
     </label>
     <div id="geofence-address-wrap" style="margin-bottom:1rem; ${profile?.geofence_enabled ? '' : 'display:none;'}">
       <input type="text" id="geofence-address" placeholder="Workplace address" style="width:100%; max-width:320px; padding:0.5rem; margin-bottom:0.4rem;">
@@ -3846,6 +3846,7 @@ async function loadSettings() {
       <div style="margin:0.5rem 0 1rem;">
         <input type="text" id="remote-address" placeholder="Workplace address" style="width:100%; max-width:320px; padding:0.5rem; margin-bottom:0.4rem;">
         <button type="button" onclick="setRemoteClockLocation()">Set location</button>
+        <button type="button" onclick="useRemoteClockDeviceLocation()">Use my current location</button>
         <p id="remote-location-status" style="font-size:0.85rem; color:#64748b; margin-top:0.3rem;"></p>
         <label style="display:block; margin-top:0.6rem;">Radius (metres)<br>
           <input type="number" id="remote-radius" min="50" max="2000" value="${profile?.remote_geofence_radius_m || 150}" style="width:120px;" onchange="saveRemoteClock()">
@@ -3853,6 +3854,7 @@ async function loadSettings() {
         <label style="display:block; margin-top:0.6rem;">Minimum location accuracy (metres)<br>
           <input type="number" id="remote-accuracy" min="20" max="500" value="${profile?.remote_max_accuracy_m || 100}" style="width:120px;" onchange="saveRemoteClock()">
         </label>
+        <p id="remote-settings-error" role="alert" style="color:#b45309; min-height:1.2em; margin:0.35rem 0 0;"></p>
         <p style="font-size:0.8rem; color:#64748b; margin:0.35rem 0 0;">A reading worse than this is refused. Default 100 m.</p>
       </div>
     </div>
@@ -3958,17 +3960,55 @@ window.saveRemoteClock = async function() {
   const options = document.getElementById('remote-clock-options');
   if (options) options.style.display = enabled ? 'block' : 'none';
   const geo = document.getElementById('remote-geofence-enabled');
-  const radius = Number(document.getElementById('remote-radius').value);
-  const accuracy = Number(document.getElementById('remote-accuracy').value);
+  const radiusRaw = document.getElementById('remote-radius').value;
+  const accuracyRaw = document.getElementById('remote-accuracy').value;
+  const errorBox = document.getElementById('remote-settings-error');
   const payload = {
     remote_clock_enabled: enabled,
     remote_geofence_enabled: !!(geo && geo.checked)
   };
-  if (radius >= 50 && radius <= 2000) payload.remote_geofence_radius_m = Math.round(radius);
-  if (accuracy >= 20 && accuracy <= 500) payload.remote_max_accuracy_m = Math.round(accuracy);
+  const problems = [];
+  if (!/^\d+$/.test(String(radiusRaw).trim())) {
+    problems.push('Radius must be between 50 and 2000 metres.');
+  } else {
+    const radius = Number(radiusRaw);
+    if (radius < 50 || radius > 2000) problems.push('Radius must be between 50 and 2000 metres.');
+    else payload.remote_geofence_radius_m = radius;
+  }
+  const accuracy = Number(String(accuracyRaw).trim());
+  if (String(accuracyRaw).trim() === '' || !Number.isFinite(accuracy) || accuracy < 20 || accuracy > 500) {
+    problems.push('Minimum accuracy must be between 20 and 500 metres.');
+  } else {
+    payload.remote_max_accuracy_m = Math.round(accuracy);
+  }
   const { error } = await db.from('profiles').update(payload).eq('id', currentUser.id);
-  if (error) alert(error.message || 'Could not save remote clock-in');
+  if (error) {
+    if (errorBox) errorBox.textContent = error.message || 'Could not save remote clock-in';
+    return;
+  }
+  if (errorBox) {
+    errorBox.textContent = problems.length ? problems.join(' ') : 'Saved';
+    errorBox.style.color = problems.length ? '#b45309' : '#166534';
+    errorBox.style.fontWeight = problems.length ? '600' : '700';
+  }
 };
+
+async function saveRemoteGeofencePoint(lat, lng) {
+  const clockOn = document.getElementById('remote-clock-enabled');
+  const enableGeo = !!(clockOn && clockOn.checked);
+  const payload = {
+    remote_geofence_lat: lat,
+    remote_geofence_lng: lng
+  };
+  if (enableGeo) payload.remote_geofence_enabled = true;
+  const { error } = await db.from('profiles').update(payload).eq('id', currentUser.id);
+  if (error) return error;
+  if (enableGeo) {
+    const geo = document.getElementById('remote-geofence-enabled');
+    if (geo) geo.checked = true;
+  }
+  return null;
+}
 
 window.setRemoteClockLocation = async function() {
   const address = document.getElementById('remote-address').value.trim();
@@ -3979,17 +4019,43 @@ window.setRemoteClockLocation = async function() {
     const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1`);
     const data = await res.json();
     if (!data.length) return status.textContent = 'Address not found';
-    const { error } = await db.from('profiles').update({
-      remote_geofence_lat: parseFloat(data[0].lat),
-      remote_geofence_lng: parseFloat(data[0].lon),
-      remote_geofence_enabled: true
-    }).eq('id', currentUser.id);
+    const lat = parseFloat(data[0].lat);
+    const lng = parseFloat(data[0].lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return status.textContent = 'Address not found';
+    const error = await saveRemoteGeofencePoint(lat, lng);
     if (error) return status.textContent = error.message || 'Could not save the location';
-    const geo = document.getElementById('remote-geofence-enabled');
-    if (geo) geo.checked = true;
     status.textContent = 'Location set';
   } catch (err) {
     status.textContent = 'Could not look up address';
+  }
+};
+
+window.useRemoteClockDeviceLocation = async function() {
+  const status = document.getElementById('remote-location-status');
+  if (!status) return;
+  status.textContent = 'Reading location…';
+  try {
+    const coords = await readPhoneLocation();
+    const lat = coords.latitude;
+    const lng = coords.longitude;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      status.textContent = 'Could not read your location. Move to an open area and try again.';
+      return;
+    }
+    const error = await saveRemoteGeofencePoint(lat, lng);
+    if (error) {
+      status.textContent = error.message || 'Could not save the location';
+      return;
+    }
+    const accuracy = Number(coords.accuracy);
+    const about = Number.isFinite(accuracy) ? ` (accuracy about ${Math.round(accuracy)} m)` : '';
+    let message = 'Location set from this device' + about;
+    if (Number.isFinite(accuracy) && accuracy > 100) {
+      message += '. This reading is not very accurate; try again outdoors or type the address.';
+    }
+    status.textContent = message;
+  } catch (err) {
+    status.textContent = (err && err.message) || 'Could not read your location. Move to an open area and try again.';
   }
 };
 
@@ -4177,11 +4243,13 @@ async function loadStaff() {
   const list = document.getElementById('staff-list');
   list.innerHTML = staff?.map(s => `
     <div class="staff-item" onclick="openEmployeeProfile('${s.id}')" style="cursor:pointer;">
-      ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;margin-right:0.5rem;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;margin-right:0.5rem;"></div>'}
-      <span>${s.name}</span>
-      ${portalStatusBadge(portal, s.id)}
-      ${s.starter_form_completed ? '<span style="color:#16a34a; font-size:0.8rem; margin-left:0.5rem;">Form done</span>' : ''}
-      <button onclick="event.stopPropagation(); archiveStaff('${s.id}')">Archive</button>
+      <div class="staff-item-main">
+        ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;flex-shrink:0;"></div>'}
+        <span>${esc(s.name)}</span>
+        ${portalStatusBadge(portal, s.id)}
+        ${s.starter_form_completed ? '<span style="color:#16a34a; font-size:0.8rem;">Form done</span>' : ''}
+      </div>
+      <button type="button" class="btn-compact" onclick="event.stopPropagation(); archiveStaff('${s.id}')">Archive</button>
     </div>
   `).join('') || '<p>No employees yet</p>';
 }
@@ -4208,9 +4276,11 @@ async function loadArchived() {
     <div id="archived-list">
       ${staff?.map(s => `
         <div class="staff-item" style="display:flex; align-items:center; gap:0.75rem; padding:0.5rem 0;">
-          <span>${s.name}</span>
-          ${portalStatusBadge(portal, s.id)}
-          <button onclick="reinstateStaff('${s.id}')" style="margin-left:auto;">Reinstate</button>
+          <div class="staff-item-main">
+            <span>${esc(s.name)}</span>
+            ${portalStatusBadge(portal, s.id)}
+          </div>
+          <button type="button" class="btn-compact" onclick="reinstateStaff('${s.id}')">Reinstate</button>
         </div>
       `).join('') || '<p>No archived employees</p>'}
     </div>
@@ -5887,27 +5957,25 @@ function scheduleWeekCosts(staff, schedules, dayDates, history) {
     dayHours[date] = 0;
     dayShifts[date] = 0;
   });
-  let weekWage = 0;
   (staff || []).forEach((person) => {
     const fallback = parseFloat(person.hourly_rate) || 0;
     const hourly = isHourlyWorker(person.worker_type);
-    let personWage = 0;
     dayDates.forEach((date) => {
       const holiday = (person.holiday_booked || []).some((period) => date >= period.start && date <= period.end);
+      if (holiday) return;
       const shifts = (schedules || []).filter((shift) => shift.name === person.name && shift.date === date);
       shifts.forEach((shift) => {
         const shown = shownHours(hoursBetween(shift.start_time, shift.end_time));
         const cost = shown * rateForDay(history, person.id, date, fallback);
-        if (hourly) personWage += cost;
-        if (hourly && !holiday) {
+        if (hourly) {
           if (shift.start_time || shift.end_time) dayShifts[date] += 1;
           dayHours[date] += shown;
           dayWages[date] += cost;
         }
       });
     });
-    if (hourly) weekWage += personWage;
   });
+  const weekWage = dayDates.reduce((sum, date) => sum + (dayWages[date] || 0), 0);
   return { dayWages, dayHours, dayShifts, weekWage };
 }
 
@@ -5946,16 +6014,18 @@ function dashboardCardError(box, title, error) {
 
 function renderDashboard(host, ctx) {
   if (!host) return;
+  stopDashboardCostTimer();
   dashboardContext = ctx;
+  const showUpcoming = !(ctx.mode === 'manager' && !ctx.canEmployees && !ctx.canHoliday);
   host.innerHTML = `
     <div class="dashboard-grid">
       ${ctx.canSchedule ? '<section id="dashboard-costs" class="dashboard-card dashboard-span"><p>Loading…</p></section>' : ''}
-      <section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>
+      ${showUpcoming ? '<section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>' : ''}
       ${(ctx.mode === 'owner' || ctx.canEmployees) ? '<section id="dashboard-news" class="dashboard-card"><p>Loading…</p></section>' : ''}
       <section id="dashboard-activity" class="dashboard-card"><p>Loading…</p></section>
     </div>`;
   if (ctx.canSchedule) fillDashboardCosts(ctx);
-  fillDashboardUpcoming(ctx);
+  if (showUpcoming) fillDashboardUpcoming(ctx);
   if (ctx.mode === 'owner' || ctx.canEmployees) fillDashboardNews(ctx);
   fillDashboardActivity(ctx);
 }
@@ -5971,6 +6041,7 @@ function loadDashboard() {
     canHoliday: true,
     canEmployees: true,
     canDocuments: true,
+    canTimesheets: true,
     subscription: hasSubscription()
   });
 }
@@ -5978,21 +6049,207 @@ function loadDashboard() {
 function shiftDashboardWeek(delta) {
   if (!dashboardContext) return;
   dashboardContext.weekOffset += delta;
-  if (dashboardContext.mode === 'manager') window.managerDashboardWeekOffset = dashboardContext.weekOffset;
+  if (dashboardContext.mode === 'manager' && typeof setManagerDashboardWeekOffset === 'function') {
+    setManagerDashboardWeekOffset(dashboardContext.weekOffset);
+  }
   fillDashboardCosts(dashboardContext);
 }
 window.shiftDashboardWeek = shiftDashboardWeek;
 
 let dashboardCostToken = 0;
+let dashboardCostTimer = null;
+let dashboardCostSnapshot = null;
+let dashboardForecastAmount = null;
+
+function stopDashboardCostTimer() {
+  if (dashboardCostTimer) {
+    clearInterval(dashboardCostTimer);
+    dashboardCostTimer = null;
+  }
+}
+
+function dashboardCostCardVisible() {
+  const box = document.getElementById('dashboard-costs');
+  if (!box || !box.isConnected) return false;
+  if (dashboardContext && dashboardContext.mode === 'manager') {
+    const screen = document.getElementById('manager-screen');
+    return !!(screen && screen.classList.contains('active') && screen.contains(box));
+  }
+  const tab = document.getElementById('dashboard-tab');
+  const screen = document.getElementById('admin-screen');
+  return !!(tab && tab.classList.contains('active') && tab.contains(box) && screen && screen.classList.contains('active'));
+}
+
+function dashboardCanUseClocks(ctx) {
+  if (!ctx) return false;
+  if (ctx.mode === 'manager') return !!ctx.canTimesheets;
+  return true;
+}
+
+function clocksByStaffId(clocks) {
+  const grouped = {};
+  (clocks || []).forEach((row) => {
+    if (!grouped[row.staff_id]) grouped[row.staff_id] = [];
+    grouped[row.staff_id].push(row);
+  });
+  return grouped;
+}
+
+async function dashboardClockRows(ctx, week) {
+  const fetchStart = new Date(week.start.getTime() - 36 * 60 * 60 * 1000);
+  const fetchEnd = new Date(week.end.getTime() + 36 * 60 * 60 * 1000);
+  let res = await db.from('clocks')
+    .select('id, staff_id, type, timestamp, source')
+    .eq('owner_id', ctx.ownerId)
+    .gte('timestamp', fetchStart.toISOString())
+    .lte('timestamp', fetchEnd.toISOString())
+    .order('timestamp');
+  if (res.error && /source|schema cache|column/i.test(res.error.message || '')) {
+    res = await db.from('clocks')
+      .select('id, staff_id, type, timestamp')
+      .eq('owner_id', ctx.ownerId)
+      .gte('timestamp', fetchStart.toISOString())
+      .lte('timestamp', fetchEnd.toISOString())
+      .order('timestamp');
+  }
+  return res;
+}
+
+function actualDayFigures(staff, grouped, date, history, now) {
+  let shifts = 0;
+  let hours = 0;
+  let wage = 0;
+  let notOut = 0;
+  let running = false;
+  const todayLocal = toDateString(now);
+  (staff || []).forEach((person) => {
+    const entries = grouped[person.id] || [];
+    if (person.archived) {
+      const workedThatDay = entries.some((clock) => toDateString(new Date(clock.timestamp)) === date);
+      if (!workedThatDay) return;
+    }
+    const figures = dayFigures(entries, date, now);
+    const started = shiftsFromClocks(entries).filter((shift) => toDateString(shift.start) === date);
+    shifts += started.length;
+    started.forEach((shift) => {
+      const closed = shift.events.some((entry) => entry.type === 'out');
+      if (!closed && date < todayLocal) notOut += 1;
+    });
+    if (figures.running) running = true;
+    const shown = shownHours(figures.hours);
+    if (!(shown > 0)) return;
+    hours += shown;
+    if (isHourlyWorker(person.worker_type)) {
+      const rate = rateForDay(history, person.id, date, parseFloat(person.hourly_rate) || 0);
+      if (rate > 0) wage += shown * rate;
+    }
+  });
+  return { shifts, hours, wage, notOut, running };
+}
+
+function dashboardDayFigure(snapshot, grouped, date, now, usingActuals) {
+  const today = ukTodayString();
+  if (date > today || !usingActuals) {
+    const active = (snapshot.staff || []).filter((person) => !person.archived);
+    const costs = scheduleWeekCosts(active, snapshot.schedules, [date], snapshot.history);
+    return {
+      shifts: costs.dayShifts[date] || 0,
+      hours: costs.dayHours[date] || 0,
+      wage: costs.dayWages[date] || 0,
+      notOut: 0,
+      running: false,
+      kind: date < today ? 'scheduled' : (date === today ? 'today' : 'planned'),
+      label: date < today ? 'Scheduled' : (date === today ? 'Today' : 'Planned')
+    };
+  }
+  const actual = actualDayFigures(snapshot.staff, grouped, date, snapshot.history, now);
+  if (date === today) {
+    return {
+      ...actual,
+      kind: 'today',
+      label: actual.running ? 'Today · running' : 'Today · so far'
+    };
+  }
+  return { ...actual, kind: 'done', label: '✓ Done' };
+}
+
+function dashboardWeekCostLabel(dayDates, usingActuals) {
+  const today = ukTodayString();
+  const allPast = dayDates.every((date) => date < today);
+  const allFuture = dayDates.every((date) => date > today);
+  if (!usingActuals || allFuture) return 'Week cost (planned)';
+  if (allPast) return 'Week cost (actual)';
+  return 'Week cost (actual so far + planned)';
+}
+
+function dashboardCostFootnote(dayDates, usingActuals, clocksNote, showMoney) {
+  const today = ukTodayString();
+  const hasPastOrToday = dayDates.some((date) => date <= today);
+  const hasFuture = dayDates.some((date) => date > today);
+  const parts = [];
+  if (clocksNote) parts.push(clocksNote);
+  if (usingActuals && hasPastOrToday && hasFuture) {
+    parts.push('Past days and today use clock-ins. Future days use scheduled shifts. Today counts what has been worked so far; later shifts today are not added.');
+  } else if (usingActuals && hasPastOrToday) {
+    parts.push(dayDates.includes(today)
+      ? 'Today uses clock-ins and counts what has been worked so far; later shifts today are not added.'
+      : 'Past days use clock-ins.');
+  } else {
+    parts.push('Scheduled shifts × pay rate.');
+  }
+  parts.push(showMoney ? 'Excludes salaried staff, employer NI and pension.' : 'Pay is hidden.');
+  return parts.join(' ');
+}
+
+function paintDashboardCostBody(snapshot, clocks, usingActuals, clocksNote) {
+  const body = document.getElementById('dashboard-cost-body');
+  if (!body || !snapshot) return;
+  const now = new Date();
+  const grouped = clocksByStaffId(clocks);
+  const days = snapshot.dayDates.map((date) => dashboardDayFigure(snapshot, grouped, date, now, usingActuals));
+  const weekHours = days.reduce((sum, day) => sum + (day.hours || 0), 0);
+  const weekWage = days.reduce((sum, day) => sum + (day.wage || 0), 0);
+  snapshot.lastWeekWage = weekWage;
+  const tiles = snapshot.dayDates.map((date, index) => {
+    const day = days[index];
+    const heading = parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+    const style = day.kind === 'done'
+      ? 'background:#dcfce7; color:#166534;'
+      : (day.kind === 'today' ? 'background:#fff; color:#1d4ed8; outline:2px solid #2563eb;' : 'background:#f8fafc; color:#334155;');
+    const money = snapshot.showMoney ? `<div style="font-weight:700;">£${formatPay(day.wage || 0)}</div>` : '';
+    const notOut = day.notOut > 0 ? `<div style="font-size:0.75rem;">${day.notOut} not out</div>` : '';
+    return `<div style="border-radius:8px; padding:0.45rem; ${style}">
+      <div style="font-size:0.75rem;">${esc(heading)}</div>
+      <div style="font-size:0.75rem; font-weight:700;">${esc(day.label)}</div>
+      <div style="font-size:0.85rem;">${day.shifts || 0} shifts</div>
+      <div style="font-size:0.85rem;">${formatHours(day.hours || 0)} hrs</div>
+      ${money}
+      ${notOut}
+    </div>`;
+  }).join('');
+  const costLabel = dashboardWeekCostLabel(snapshot.dayDates, usingActuals);
+  const moneyTotal = snapshot.showMoney ? `<div>${esc(costLabel)} <strong>£${formatPay(weekWage)}</strong></div>` : '';
+  const footnote = dashboardCostFootnote(snapshot.dayDates, usingActuals, clocksNote, snapshot.showMoney);
+  body.innerHTML = `
+    <div class="dashboard-days">${tiles}</div>
+    <div style="margin-top:0.75rem;">
+      ${moneyTotal}
+      <div>Week hours <strong>${formatHours(weekHours)}</strong></div>
+    </div>
+    <p style="color:#94a3b8; font-size:0.8rem;">${esc(footnote)}</p>
+    ${snapshot.payError ? `<p style="color:#b45309;">${esc(snapshot.payError.message || 'Pay rates could not be loaded.')}</p>` : ''}`;
+}
 
 async function fillDashboardCosts(ctx) {
   const box = document.getElementById('dashboard-costs');
   if (!box || !ctx || !ctx.canSchedule) return;
   const full = ctx.mode === 'manager' ? ctx.subscription !== false : hasSubscription();
   if (!full) {
+    stopDashboardCostTimer();
     showPlanLock(box, { kind: 'full', feature: 'Scheduling', audience: ctx.mode === 'manager' ? 'manager' : 'owner' });
     return;
   }
+  stopDashboardCostTimer();
   const token = ++dashboardCostToken;
   box.innerHTML = '<p>Loading…</p>';
   try {
@@ -6001,27 +6258,32 @@ async function fillDashboardCosts(ctx) {
     const loaded = await dashboardScheduleData(ctx, dayDates);
     if (token !== dashboardCostToken) return;
     if (loaded.error) return dashboardCardError(box, 'Staff costs', loaded.error);
-    const costs = scheduleWeekCosts(loaded.staff, loaded.schedules, dayDates, loaded.history);
+    const canUseClocks = dashboardCanUseClocks(ctx);
+    let clocks = [];
+    let clocksFailed = false;
+    if (canUseClocks) {
+      const clockRes = await dashboardClockRows(ctx, week);
+      if (token !== dashboardCostToken) return;
+      if (clockRes.error) clocksFailed = true;
+      else clocks = clockRes.data || [];
+    }
+    const usingActuals = canUseClocks && !clocksFailed;
+    const clocksNote = !canUseClocks && ctx.mode === 'manager'
+      ? 'Clock-in figures need the Timesheets permission.'
+      : (clocksFailed ? 'Clock-in figures could not be loaded.' : '');
     const showMoney = !!ctx.canPay && !loaded.payError;
-    const today = ukTodayString();
-    const tiles = dayDates.map((date) => {
-      const when = date < today ? 'done' : (date === today ? 'today' : 'planned');
-      const label = when === 'done' ? '✓ Done' : (when === 'today' ? 'Today' : 'Planned');
-      const style = when === 'done'
-        ? 'background:#dcfce7; color:#166534;'
-        : (when === 'today' ? 'background:#fff; color:#1d4ed8; outline:2px solid #2563eb;' : 'background:#f8fafc; color:#334155;');
-      const money = showMoney ? `<div style="font-weight:700;">£${formatPay(costs.dayWages[date] || 0)}</div>` : '';
-      const heading = parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
-      return `<div style="border-radius:8px; padding:0.45rem; ${style}">
-        <div style="font-size:0.75rem;">${esc(heading)}</div>
-        <div style="font-size:0.75rem; font-weight:700;">${label}</div>
-        <div style="font-size:0.85rem;">${costs.dayShifts[date] || 0} shifts</div>
-        <div style="font-size:0.85rem;">${formatHours(costs.dayHours[date] || 0)} hrs</div>
-        ${money}
-      </div>`;
-    }).join('');
-    const weekHours = dayDates.reduce((sum, date) => sum + (costs.dayHours[date] || 0), 0);
-    const moneyTotal = showMoney ? `<div>Week cost <strong>£${formatPay(costs.weekWage)}</strong></div>` : '';
+    dashboardCostSnapshot = {
+      ctx,
+      week,
+      dayDates,
+      staff: loaded.staff,
+      schedules: loaded.schedules,
+      history: loaded.history,
+      payError: loaded.payError,
+      canUseClocks,
+      showMoney,
+      lastWeekWage: 0
+    };
     const heading = (ctx.weekOffset || 0) === 0 ? "This week's staff costs" : 'Staff costs';
     box.innerHTML = `
       <div style="display:flex; align-items:center; gap:0.75rem; margin-bottom:0.75rem;">
@@ -6030,31 +6292,52 @@ async function fillDashboardCosts(ctx) {
         <button type="button" id="dashboard-week-next" aria-label="Next week">→</button>
       </div>
       <p style="text-align:center; color:#64748b; margin-top:0;">${esc(formatDate(week.start))} – ${esc(formatDate(week.end))}</p>
-      <div class="dashboard-days">${tiles}</div>
-      <div style="margin-top:0.75rem;">
-        ${moneyTotal}
-        <div>Week hours <strong>${formatHours(weekHours)}</strong></div>
-      </div>
-      ${showMoney ? '<p style="color:#94a3b8; font-size:0.8rem;">Scheduled shifts × pay rate. Excludes salaried staff, employer NI and pension.</p>' : '<p style="color:#94a3b8; font-size:0.8rem;">Scheduled hours only. Pay is hidden.</p>'}
-      ${loaded.payError ? `<p style="color:#b45309;">${esc(loaded.payError.message || 'Pay rates could not be loaded.')}</p>` : ''}
+      <div id="dashboard-cost-body"></div>
       <div id="dashboard-forecast"></div>`;
     const prev = document.getElementById('dashboard-week-prev');
     const next = document.getElementById('dashboard-week-next');
     if (prev) prev.onclick = () => shiftDashboardWeek(-1);
     if (next) next.onclick = () => shiftDashboardWeek(1);
-    if (showMoney) fillDashboardForecast(ctx, mondayDateString(week.start), costs.weekWage, token);
+    paintDashboardCostBody(dashboardCostSnapshot, clocks, usingActuals, clocksNote);
+    if (showMoney) fillDashboardForecast(ctx, mondayDateString(week.start), dashboardCostSnapshot.lastWeekWage, token);
+    if (canUseClocks) {
+      dashboardCostTimer = setInterval(() => {
+        if (!dashboardCostCardVisible()) {
+          stopDashboardCostTimer();
+          return;
+        }
+        refreshDashboardClocks();
+      }, 60000);
+    }
   } catch (err) {
     dashboardCardError(box, "This week's staff costs", err);
   }
 }
 
+async function refreshDashboardClocks() {
+  const snapshot = dashboardCostSnapshot;
+  if (!snapshot || !dashboardCostCardVisible()) {
+    stopDashboardCostTimer();
+    return;
+  }
+  if (!snapshot.canUseClocks) return;
+  const token = ++dashboardCostToken;
+  const clockRes = await dashboardClockRows(snapshot.ctx, snapshot.week);
+  if (token !== dashboardCostToken) return;
+  const failed = !!clockRes.error;
+  paintDashboardCostBody(snapshot, failed ? [] : (clockRes.data || []), !failed, failed ? 'Clock-in figures could not be loaded.' : '');
+  if (snapshot.showMoney && document.getElementById('dashboard-forecast-result')) {
+    paintForecastResult(dashboardForecastAmount, snapshot.lastWeekWage);
+  }
+}
+
 async function dashboardScheduleData(ctx, dayDates) {
   if (ctx.mode === 'manager') {
-    const staffError = typeof loadManagerStaff === 'function' ? await loadManagerStaff() : null;
-    if (staffError) return { error: staffError };
+    const staffRes = await db.rpc('manager_staff_rows');
+    if (staffRes.error) return { error: staffRes.error };
     const sched = await db.from('schedules').select('name, date, start_time, end_time').eq('owner_id', ctx.ownerId).gte('date', dayDates[0]).lte('date', dayDates[6]);
     if (sched.error) return { error: sched.error };
-    let staff = (managerStaff || []).map((person) => ({ ...person }));
+    let staff = (staffRes.data || []).map((person) => ({ ...person }));
     let history = null;
     let payError = null;
     if (ctx.canPay) {
@@ -6079,7 +6362,7 @@ async function dashboardScheduleData(ctx, dayDates) {
     }
     return { staff, schedules: sched.data || [], history, payError };
   }
-  const staffRes = await db.from('staff').select('id, name, hourly_rate, holiday_booked, worker_type').eq('owner_id', ctx.ownerId).eq('archived', false).order('name');
+  const staffRes = await db.from('staff').select('id, name, hourly_rate, holiday_booked, worker_type, archived').eq('owner_id', ctx.ownerId).order('name');
   if (staffRes.error) return { error: staffRes.error };
   const sched = await db.from('schedules').select('name, date, start_time, end_time').eq('owner_id', ctx.ownerId).gte('date', dayDates[0]).lte('date', dayDates[6]);
   if (sched.error) return { error: sched.error };
@@ -6092,6 +6375,14 @@ async function dashboardScheduleData(ctx, dayDates) {
   };
 }
 
+function forecastWeekLabel(weekStart, weekOffset) {
+  if (!weekOffset) return 'Forecast revenue this week (£)';
+  const [year, month, day] = String(weekStart || '').split('-').map(Number);
+  const date = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
+  const label = date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  return `Forecast revenue for the week of ${label} (£)`;
+}
+
 async function fillDashboardForecast(ctx, weekStart, weekWage, token) {
   const host = document.getElementById('dashboard-forecast');
   if (!host) return;
@@ -6102,8 +6393,9 @@ async function fillDashboardForecast(ctx, weekStart, weekWage, token) {
     return;
   }
   const amount = existing.data ? existing.data.amount : null;
+  dashboardForecastAmount = amount == null || amount === '' ? null : Number(amount);
   host.innerHTML = `
-    <label style="display:block; margin-top:0.75rem;">Forecast revenue this week (£)<br>
+    <label style="display:block; margin-top:0.75rem;">${esc(forecastWeekLabel(weekStart, ctx.weekOffset || 0))}<br>
       <span style="display:flex; gap:0.5rem; align-items:center; margin-top:0.35rem;">
         <input id="dashboard-forecast-amount" type="number" min="0" step="0.01" value="${amount == null ? '' : esc(amount)}" style="width:140px; padding:0.4rem;">
         <button type="button" id="dashboard-forecast-save">Save</button>
@@ -6111,9 +6403,9 @@ async function fillDashboardForecast(ctx, weekStart, weekWage, token) {
       </span>
     </label>
     <div id="dashboard-forecast-result" style="margin-top:0.6rem;"></div>`;
-  paintForecastResult(amount, weekWage);
+  paintForecastResult(dashboardForecastAmount, weekWage);
   const button = document.getElementById('dashboard-forecast-save');
-  if (button) button.onclick = () => saveDashboardForecast(ctx, weekStart, weekWage);
+  if (button) button.onclick = () => saveDashboardForecast(ctx, weekStart, dashboardCostSnapshot ? dashboardCostSnapshot.lastWeekWage : weekWage);
 }
 
 function paintForecastResult(amount, weekWage) {
@@ -6139,13 +6431,32 @@ function paintForecastResult(amount, weekWage) {
   result.innerHTML = `<p>Staff cost: <strong>£${formatPay(cost)}</strong> = ${costPct.toFixed(1)}% of forecast revenue</p><p>Left after staff costs: <strong>£${formatPay(left)}</strong> (${leftPct.toFixed(1)}%)</p>`;
 }
 
+function markForecastNote(note, text, ok) {
+  if (!note) return;
+  note.textContent = text;
+  note.style.color = ok ? '#166534' : '#b45309';
+  note.style.fontWeight = ok ? '700' : '600';
+}
+
 async function saveDashboardForecast(ctx, weekStart, weekWage) {
   const input = document.getElementById('dashboard-forecast-amount');
   const note = document.getElementById('dashboard-forecast-note');
   const raw = input ? input.value.trim() : '';
-  const amount = raw === '' ? NaN : Number(raw);
+  if (raw === '') {
+    const removed = await db.from('revenue_forecasts').delete().eq('owner_id', ctx.ownerId).eq('week_start', weekStart);
+    if (removed.error) {
+      markForecastNote(note, removed.error.message || 'Could not clear', false);
+      return;
+    }
+    dashboardForecastAmount = null;
+    if (input) input.value = '';
+    markForecastNote(note, 'Cleared', true);
+    paintForecastResult(null, weekWage);
+    return;
+  }
+  const amount = Number(raw);
   if (!Number.isFinite(amount) || amount < 0) {
-    if (note) note.textContent = 'Enter 0 or more';
+    markForecastNote(note, 'Enter 0 or more', false);
     return;
   }
   const saved = await db.from('revenue_forecasts').upsert({
@@ -6156,14 +6467,11 @@ async function saveDashboardForecast(ctx, weekStart, weekWage) {
     updated_at: new Date().toISOString()
   }, { onConflict: 'owner_id,week_start' });
   if (saved.error) {
-    if (note) note.textContent = saved.error.message || 'Could not save';
+    markForecastNote(note, saved.error.message || 'Could not save', false);
     return;
   }
-  if (note) {
-    note.textContent = 'Saved';
-    note.style.color = '#166534';
-    note.style.fontWeight = '700';
-  }
+  dashboardForecastAmount = amount;
+  markForecastNote(note, 'Saved', true);
   paintForecastResult(amount, weekWage);
 }
 
@@ -6181,11 +6489,13 @@ async function fillDashboardUpcoming(ctx) {
     const res = await db.rpc('dashboard_upcoming', { p_owner: ctx.ownerId, p_days: 14 });
     if (res.error) return dashboardCardError(box, 'Coming up', res.error);
     const allowHoliday = ctx.mode === 'manager' ? (ctx.canHoliday && ctx.subscription !== false) : hasSubscription();
+    const today = ukTodayString();
     const rows = (res.data || []).filter((row) => row.kind === 'birthday' || (row.kind === 'holiday' && allowHoliday));
     rows.sort((a, b) => String(a.event_date).localeCompare(String(b.event_date)) || String(a.staff_name).localeCompare(String(b.staff_name)));
     const groups = [];
     rows.forEach((row) => {
-      const key = String(row.event_date || '').slice(0, 10);
+      let key = String(row.event_date || '').slice(0, 10);
+      if (row.kind === 'holiday' && key && key < today) key = today;
       let group = groups.find((item) => item.key === key);
       if (!group) {
         group = { key, items: [] };
@@ -6198,7 +6508,7 @@ async function fillDashboardUpcoming(ctx) {
         <h4 style="margin:0.8rem 0 0.25rem;">${esc(upcomingHeading(group.key))}</h4>
         ${group.items.map((row) => {
           if (row.kind === 'holiday') {
-            const until = row.end_date ? shortUkDate(String(row.end_date).slice(0, 10)) : shortUkDate(group.key);
+            const until = row.end_date ? shortUkDate(String(row.end_date).slice(0, 10)) : shortUkDate(String(row.event_date || group.key).slice(0, 10));
             return `<div>🌴 ${esc(row.staff_name)} on holiday until ${esc(until)}</div>`;
           }
           return `<div>🎂 ${esc(row.staff_name)}'s birthday</div>`;
@@ -6216,11 +6526,79 @@ function newsFull(ctx) {
   return ctx.mode === 'manager' ? ctx.subscription !== false : hasSubscription();
 }
 
+let newsFlash = '';
+
+function formatUkStamp(iso) {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London',
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+  const pick = (type) => {
+    const part = parts.find((item) => item.type === type);
+    return part ? part.value : '';
+  };
+  let hour = pick('hour');
+  if (hour === '24') hour = '00';
+  return `${pick('day')}/${pick('month')}/${pick('year')} ${hour}:${pick('minute')}`;
+}
+
+function ukDateFromIso(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/London',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(date);
+}
+
+function londonOffsetMinutes(instant) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  }).formatToParts(instant);
+  const pick = (type) => {
+    const part = parts.find((item) => item.type === type);
+    return Number(part ? part.value : '0');
+  };
+  let hour = pick('hour');
+  if (hour === 24) hour = 0;
+  const asUtc = Date.UTC(pick('year'), pick('month') - 1, pick('day'), hour, pick('minute'), pick('second'));
+  return Math.round((asUtc - instant.getTime()) / 60000);
+}
+
+function newsUntilStamp(value) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const [year, month, day] = value.split('-').map(Number);
+  let utc = Date.UTC(year, month - 1, day, 23, 59, 59);
+  for (let i = 0; i < 3; i++) {
+    const next = Date.UTC(year, month - 1, day, 23, 59, 59) - londonOffsetMinutes(new Date(utc)) * 60000;
+    if (next === utc) break;
+    utc = next;
+  }
+  return new Date(utc).toISOString();
+}
+
 function newsStatusLabel(row) {
   if (row.archived_at) return 'Archived';
   if (!row.published_at) return 'Draft';
   if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return 'Expired';
-  return 'Published ' + formatStamp(row.published_at);
+  return 'Published ' + formatUkStamp(row.published_at);
 }
 
 function newsPlain(text) {
@@ -6231,8 +6609,13 @@ async function loadMemberNews() {
   const box = document.getElementById('member-news');
   if (!box) return;
   box.innerHTML = '';
+  const nowIso = new Date().toISOString();
   const res = await db.from('staff_news')
     .select('id, title, body, published_at, expires_at, archived_at')
+    .not('published_at', 'is', null)
+    .is('archived_at', null)
+    .lte('published_at', nowIso)
+    .or('expires_at.is.null,expires_at.gt.' + nowIso)
     .order('published_at', { ascending: false })
     .limit(10);
   if (res.error || !res.data) return;
@@ -6249,7 +6632,7 @@ async function loadMemberNews() {
       ${rows.map((row) => `
         <div style="margin-top:0.75rem;">
           <div style="font-weight:700;">${newsPlain(row.title)}</div>
-          <div style="color:#64748b; font-size:0.8rem;">${esc(formatStamp(row.published_at))}</div>
+          <div style="color:#64748b; font-size:0.8rem;">${esc(formatUkStamp(row.published_at))}</div>
           <div style="margin-top:0.25rem;">${newsPlain(row.body)}</div>
         </div>
       `).join('')}
@@ -6281,57 +6664,115 @@ async function fillDashboardNews(ctx) {
   }
 }
 
+function showNewsEditor(row) {
+  const editing = document.getElementById('news-editing');
+  const cancel = document.getElementById('news-cancel');
+  const publish = document.getElementById('news-publish');
+  const draft = document.getElementById('news-draft');
+  const save = document.getElementById('news-save');
+  const unpublish = document.getElementById('news-unpublish');
+  const id = document.getElementById('news-id');
+  const title = document.getElementById('news-title');
+  const body = document.getElementById('news-body');
+  const until = document.getElementById('news-until');
+  if (!id || !title || !body || !until) return;
+  if (!row) {
+    id.value = '';
+    title.value = '';
+    body.value = '';
+    until.value = '';
+    if (editing) {
+      editing.hidden = true;
+      editing.textContent = '';
+    }
+    if (cancel) cancel.hidden = true;
+    if (save) save.hidden = true;
+    if (unpublish) unpublish.hidden = true;
+    if (draft) draft.hidden = false;
+    if (publish) publish.hidden = false;
+    return;
+  }
+  id.value = row.id;
+  title.value = row.title || '';
+  body.value = row.body || '';
+  until.value = ukDateFromIso(row.expires_at);
+  if (editing) {
+    editing.hidden = false;
+    editing.textContent = 'Editing: ' + (row.title || '');
+  }
+  if (cancel) cancel.hidden = false;
+  if (save) save.hidden = false;
+  if (draft) draft.hidden = true;
+  if (publish) publish.hidden = !!row.published_at;
+  if (unpublish) unpublish.hidden = !row.published_at;
+}
+
 function paintDashboardNews(ctx, rows) {
   const box = document.getElementById('dashboard-news');
   if (!box) return;
+  const outline = 'background:#fff; color:#0f172a; border:1px solid #e2e8f0;';
   const list = rows.length
     ? rows.map((row) => `
       <article style="border-top:1px solid #e2e8f0; padding:0.7rem 0;">
         <strong>${newsPlain(row.title)}</strong>
         <div style="color:#64748b; font-size:0.8rem;">${esc(newsStatusLabel(row))}</div>
         <div style="margin:0.35rem 0;">${newsPlain(row.body)}</div>
-        <button type="button" data-news-edit="${esc(row.id)}" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Edit</button>
-        ${row.archived_at ? '' : `<button type="button" data-news-archive="${esc(row.id)}" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>`}
+        <button type="button" data-news-edit="${esc(row.id)}" style="${outline}">Edit</button>
+        ${row.archived_at
+          ? `<button type="button" data-news-restore="${esc(row.id)}" style="${outline}">Restore</button>`
+          : `<button type="button" data-news-archive="${esc(row.id)}" style="${outline}">Archive</button>`}
       </article>
     `).join('')
     : '<p style="color:#64748b;">No news posts yet.</p>';
   box.innerHTML = `
     <h3 style="margin-top:0;">Staff news</h3>
     <form id="dashboard-news-form" style="display:flex; flex-direction:column; gap:0.45rem; max-width:520px;">
+      <p id="news-editing" hidden style="margin:0; font-weight:700;"></p>
       <input type="hidden" id="news-id" value="">
       <input id="news-title" maxlength="120" required placeholder="Title" style="padding:0.45rem;">
       <textarea id="news-body" maxlength="2000" required placeholder="Message" style="min-height:90px; padding:0.45rem;"></textarea>
       <label>Show until (optional)<br><input id="news-until" type="date"></label>
       <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
         <button type="button" id="news-publish">Publish now</button>
-        <button type="button" id="news-draft" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Save as draft</button>
+        <button type="button" id="news-draft" style="${outline}">Save as draft</button>
+        <button type="button" id="news-save" hidden>Save changes</button>
+        <button type="button" id="news-unpublish" hidden style="${outline}">Move back to draft</button>
+        <button type="button" id="news-cancel" hidden style="background:transparent; color:#64748b;">Cancel</button>
       </div>
       <p id="news-note" role="status" style="min-height:1.2em; margin:0;"></p>
     </form>
     <div id="dashboard-news-list">${list}</div>`;
-  box.querySelector('#news-publish').onclick = () => saveDashboardNews(ctx, true);
-  box.querySelector('#news-draft').onclick = () => saveDashboardNews(ctx, false);
+  const form = box.querySelector('#dashboard-news-form');
+  if (form) form.onsubmit = (event) => event.preventDefault();
+  box.querySelector('#news-publish').onclick = () => saveDashboardNews(ctx, 'publish');
+  box.querySelector('#news-draft').onclick = () => saveDashboardNews(ctx, 'draft');
+  box.querySelector('#news-save').onclick = () => saveDashboardNews(ctx, 'save');
+  box.querySelector('#news-unpublish').onclick = () => saveDashboardNews(ctx, 'unpublish');
+  box.querySelector('#news-cancel').onclick = () => showNewsEditor(null);
+  if (newsFlash) {
+    const note = box.querySelector('#news-note');
+    if (note) {
+      note.textContent = newsFlash;
+      note.style.color = '#166534';
+      note.style.fontWeight = '700';
+    }
+    newsFlash = '';
+  }
   box.querySelectorAll('[data-news-edit]').forEach((btn) => {
     btn.onclick = () => {
       const row = rows.find((item) => String(item.id) === btn.getAttribute('data-news-edit'));
-      if (!row) return;
-      box.querySelector('#news-id').value = row.id;
-      box.querySelector('#news-title').value = row.title || '';
-      box.querySelector('#news-body').value = row.body || '';
-      box.querySelector('#news-until').value = row.expires_at ? String(row.expires_at).slice(0, 10) : '';
+      if (row) showNewsEditor(row);
     };
   });
   box.querySelectorAll('[data-news-archive]').forEach((btn) => {
     btn.onclick = () => archiveDashboardNews(ctx, btn.getAttribute('data-news-archive'));
   });
+  box.querySelectorAll('[data-news-restore]').forEach((btn) => {
+    btn.onclick = () => restoreDashboardNews(ctx, btn.getAttribute('data-news-restore'));
+  });
 }
 
-function newsUntilStamp(value) {
-  if (!value) return null;
-  return new Date(value + 'T23:59:59').toISOString();
-}
-
-async function saveDashboardNews(ctx, publish) {
+async function saveDashboardNews(ctx, action) {
   const note = document.getElementById('news-note');
   const title = (document.getElementById('news-title').value || '').trim();
   const body = (document.getElementById('news-body').value || '').trim();
@@ -6341,13 +6782,21 @@ async function saveDashboardNews(ctx, publish) {
     if (note) note.textContent = 'Enter a title and a message.';
     return;
   }
+  if (action === 'unpublish') {
+    if (!(await appConfirm('Move this post back to draft? Staff will no longer see it.'))) return;
+  }
   const payload = {
     title,
     body,
-    expires_at: newsUntilStamp(until),
-    published_at: publish ? new Date().toISOString() : null,
-    archived_at: null
+    expires_at: newsUntilStamp(until)
   };
+  if (!id) {
+    payload.published_at = action === 'publish' ? new Date().toISOString() : null;
+  } else if (action === 'publish') {
+    payload.published_at = new Date().toISOString();
+  } else if (action === 'unpublish') {
+    payload.published_at = null;
+  }
   let saved;
   if (id) {
     saved = await db.from('staff_news').update(payload).eq('id', id).eq('owner_id', ctx.ownerId);
@@ -6358,6 +6807,7 @@ async function saveDashboardNews(ctx, publish) {
     if (note) note.textContent = saved.error.message || 'Could not save';
     return;
   }
+  newsFlash = 'Saved';
   fillDashboardNews(ctx);
 }
 
@@ -6365,7 +6815,30 @@ async function archiveDashboardNews(ctx, id) {
   if (!(await appConfirm('Archive this news post? Staff will no longer see it.'))) return;
   const saved = await db.from('staff_news').update({ archived_at: new Date().toISOString() }).eq('id', id).eq('owner_id', ctx.ownerId);
   if (saved.error) return alert(saved.error.message || 'Could not archive');
+  newsFlash = 'Saved';
   fillDashboardNews(ctx);
+}
+
+async function restoreDashboardNews(ctx, id) {
+  if (!(await appConfirm('Restore this post? If it is published and not expired, staff will see it again.'))) return;
+  const saved = await db.from('staff_news').update({ archived_at: null }).eq('id', id).eq('owner_id', ctx.ownerId);
+  if (saved.error) return alert(saved.error.message || 'Could not restore');
+  newsFlash = 'Saved';
+  fillDashboardNews(ctx);
+}
+
+function showOwnerEmployeesTab() {
+  document.querySelectorAll('#admin-screen .tab, #admin-screen .tab-content').forEach((el) => el.classList.remove('active'));
+  const tab = document.querySelector('#admin-screen .tab[data-tab="staff"]');
+  const content = document.getElementById('staff-tab');
+  if (tab) tab.classList.add('active');
+  if (content) content.classList.add('active');
+  if (!isPaid()) {
+    showPlanLock(content, { kind: 'essentials', audience: 'owner' });
+    showPlanChoice();
+    return false;
+  }
+  return true;
 }
 
 function activityWhen(iso) {
@@ -6428,7 +6901,10 @@ async function fillDashboardActivity(ctx) {
       };
     });
     box.querySelectorAll('[data-activity-staff]').forEach((btn) => {
-      btn.onclick = () => openEmployeeProfile(btn.getAttribute('data-activity-staff'));
+      btn.onclick = () => {
+        const staffId = btn.getAttribute('data-activity-staff');
+        if (showOwnerEmployeesTab()) openEmployeeProfile(staffId);
+      };
     });
     try { localStorage.setItem(activitySeenKey(), new Date().toISOString()); } catch (err) { /* the feed still shows */ }
   } catch (err) {
@@ -6523,6 +6999,8 @@ async function loadSchedule() {
     const rate = parseFloat(s.hourly_rate) || 0;
     let wage = 0;
     dayDates.forEach(date => {
+      const isHoliday = (s.holiday_booked || []).some(p => date >= p.start && date <= p.end);
+      if (isHoliday) return;
       const dayShifts = (schedules || []).filter(sc => sc.name === s.name && sc.date === date);
       dayShifts.forEach(shift => {
         wage += shownHours(hoursBetween(shift.start_time, shift.end_time)) * rateForDay(window._payRateHistory, s.id, date, rate);
