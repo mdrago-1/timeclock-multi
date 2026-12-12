@@ -2414,27 +2414,48 @@ async function showActions() {
   });
 }
 
+function readTabletLocation() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const coords = pos && pos.coords;
+      if (!coords || typeof coords.latitude !== 'number' || typeof coords.longitude !== 'number') return resolve(null);
+      resolve({ lat: coords.latitude, lng: coords.longitude, accuracy: coords.accuracy });
+    }, () => resolve(null), { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+  });
+}
+
+function geofenceIsOn(geo) {
+  return !!(geo && geo.geofence_enabled && geo.geofence_lat != null && geo.geofence_lng != null);
+}
+
+async function clockLocationArgs(geo) {
+  if (!geofenceIsOn(geo)) return { p_lat: null, p_lng: null, p_accuracy_m: null };
+  showStatus('Checking location…');
+  if (statusTimer) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
+  const reading = await readTabletLocation();
+  if (!reading) return { p_lat: null, p_lng: null, p_accuracy_m: null };
+  return { p_lat: reading.lat, p_lng: reading.lng, p_accuracy_m: reading.accuracy };
+}
+
 async function recordAction(type) {
   const buttons = document.getElementById('action-buttons');
   if (buttons) buttons.innerHTML = '';
   showStatus('Recording…');
+  let where = { p_lat: null, p_lng: null, p_accuracy_m: null };
   if (window._keypadDeviceToken) {
-    if (type === 'in' || type === 'out') {
-      const geo = window._keypadGeo;
-      if (geo?.geofence_enabled && geo.geofence_lat && geo.geofence_lng) {
-        const ok = await checkGeofence(geo.geofence_lat, geo.geofence_lng);
-        if (!ok) {
-          showStatus('You must be within 50m of the workplace to clock ' + type, 'error');
-          showActions();
-          return;
-        }
-      }
-    }
+    if (type === 'in' || type === 'out') where = await clockLocationArgs(window._keypadGeo);
     const { error } = await db.rpc('keypad_device_clock', {
       p_token: window._keypadDeviceToken,
       p_staff_id: currentStaff.id,
       p_type: type,
-      p_pin: currentPin
+      p_pin: currentPin,
+      p_lat: where.p_lat,
+      p_lng: where.p_lng,
+      p_accuracy_m: where.p_accuracy_m
     });
     if (error) {
       if (dropRemovedKeypad(error)) return;
@@ -2452,20 +2473,16 @@ async function recordAction(type) {
       return;
     }
     const { data: geo } = await db.rpc('keypad_geofence', { p_owner_id: ownerId });
-    if (geo?.geofence_enabled && geo.geofence_lat && geo.geofence_lng) {
-      const ok = await checkGeofence(geo.geofence_lat, geo.geofence_lng);
-      if (!ok) {
-        showStatus('You must be within 50m of the workplace to clock ' + type, 'error');
-        showActions();
-        return;
-      }
-    }
+    where = await clockLocationArgs(geo);
   }
   const { error } = await db.rpc('keypad_clock', {
     p_owner_id: ownerId,
     p_staff_id: currentStaff.id,
     p_type: type,
-    p_pin: currentPin
+    p_pin: currentPin,
+    p_lat: where.p_lat,
+    p_lng: where.p_lng,
+    p_accuracy_m: where.p_accuracy_m
   });
   if (error) {
     showStatus(error.message || 'Error recording', 'error');
@@ -2476,25 +2493,6 @@ async function recordAction(type) {
   const labels = { in: 'Clocked in', out: 'Clocked out', break_start: 'Break started', break_end: 'Break ended' };
   showStatus(`${labels[type] || 'Recorded'} at ${formatHHMM(new Date())}, ${currentStaff.name}`);
   setTimeout(showPin, 2500);
-}
-
-function checkGeofence(lat, lng) {
-  return new Promise((resolve) => {
-    if (!navigator.geolocation) return resolve(false);
-    navigator.geolocation.getCurrentPosition((pos) => {
-      const d = haversine(lat, lng, pos.coords.latitude, pos.coords.longitude);
-      resolve(d <= 50);
-    }, () => resolve(false), { enableHighAccuracy: true, timeout: 8000 });
-  });
-}
-
-function haversine(lat1, lon1, lat2, lon2) {
-  const R = 6371000;
-  const toRad = x => x * Math.PI / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
 }
 
 let statusTimer = null;
