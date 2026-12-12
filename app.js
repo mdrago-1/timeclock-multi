@@ -438,13 +438,14 @@ function setupEventListeners() {
       const content = document.getElementById(tab.dataset.tab + '-tab');
       if (content) content.classList.add('active');
       const name = tab.dataset.tab;
-      if (name === 'timesheets' || name === 'staff') {
+      if (name === 'dashboard' || name === 'timesheets' || name === 'staff') {
         if (!isPaid()) {
           showPlanLock(content, { kind: 'essentials', audience: 'owner' });
           showPlanChoice();
           return;
         }
-        if (name === 'timesheets') loadTimesheets();
+        if (name === 'dashboard') loadDashboard();
+        else if (name === 'timesheets') loadTimesheets();
         else loadStaff();
         return;
       }
@@ -1251,12 +1252,17 @@ function showAdmin() {
   finishStartupScreen();
   renderTrialBanner();
   updateShopLogo();
+  document.querySelectorAll('#admin-screen .tab, #admin-screen .tab-content').forEach((el) => el.classList.remove('active'));
+  const dashTab = document.querySelector('#admin-screen .tab[data-tab="dashboard"]');
+  const dashPanel = document.getElementById('dashboard-tab');
+  if (dashTab) dashTab.classList.add('active');
+  if (dashPanel) dashPanel.classList.add('active');
   if (!isPaid()) {
-    showPlanLock(document.getElementById('staff-tab'), { kind: 'essentials', audience: 'owner' });
+    showPlanLock(dashPanel, { kind: 'essentials', audience: 'owner' });
     showPlanChoice();
     return;
   }
-  loadStaff();
+  loadDashboard();
 }
 
 async function openBusinessHome() {
@@ -5860,6 +5866,345 @@ function changeWeek(offset) {
 }
 window.changeWeek = changeWeek;
 
+function weekDayDates(week) {
+  const dayDates = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(week.start);
+    d.setDate(week.start.getDate() + i);
+    dayDates.push(toDateString(d));
+  }
+  return dayDates;
+}
+
+function scheduleWeekCosts(staff, schedules, dayDates, history) {
+  const dayWages = {};
+  const dayHours = {};
+  const dayShifts = {};
+  dayDates.forEach((date) => {
+    dayWages[date] = 0;
+    dayHours[date] = 0;
+    dayShifts[date] = 0;
+  });
+  let weekWage = 0;
+  (staff || []).forEach((person) => {
+    const fallback = parseFloat(person.hourly_rate) || 0;
+    const hourly = isHourlyWorker(person.worker_type);
+    let personWage = 0;
+    dayDates.forEach((date) => {
+      const holiday = (person.holiday_booked || []).some((period) => date >= period.start && date <= period.end);
+      const shifts = (schedules || []).filter((shift) => shift.name === person.name && shift.date === date);
+      shifts.forEach((shift) => {
+        const shown = shownHours(hoursBetween(shift.start_time, shift.end_time));
+        const cost = shown * rateForDay(history, person.id, date, fallback);
+        if (hourly) personWage += cost;
+        if (hourly && !holiday) {
+          if (shift.start_time || shift.end_time) dayShifts[date] += 1;
+          dayHours[date] += shown;
+          dayWages[date] += cost;
+        }
+      });
+    });
+    if (hourly) weekWage += personWage;
+  });
+  return { dayWages, dayHours, dayShifts, weekWage };
+}
+
+let dashboardContext = null;
+
+function ukTodayString() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
+function addDaysIso(iso, days) {
+  const [year, month, day] = String(iso || '').split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function upcomingHeading(dateStr) {
+  const today = ukTodayString();
+  if (dateStr === today) return 'Today';
+  if (dateStr === addDaysIso(today, 1)) return 'Tomorrow';
+  const [year, month, day] = String(dateStr || '').split('-').map(Number);
+  const date = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
+  return date.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'UTC' });
+}
+
+function shortUkDate(dateStr) {
+  const [year, month, day] = String(dateStr || '').split('-').map(Number);
+  const date = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+}
+
+function dashboardCardError(box, title, error) {
+  if (!box) return;
+  box.innerHTML = `<h3 style="margin-top:0;">${esc(title)}</h3><p style="color:#b45309;">${esc((error && error.message) || 'Could not load this.')}</p>`;
+}
+
+function renderDashboard(host, ctx) {
+  if (!host) return;
+  dashboardContext = ctx;
+  host.innerHTML = `
+    <div class="dashboard-grid">
+      ${ctx.canSchedule ? '<section id="dashboard-costs" class="dashboard-card dashboard-span"><p>Loading…</p></section>' : ''}
+      <section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>
+      <section id="dashboard-news" class="dashboard-card" hidden></section>
+      <section id="dashboard-activity" class="dashboard-card" hidden></section>
+    </div>`;
+  if (ctx.canSchedule) fillDashboardCosts(ctx);
+  fillDashboardUpcoming(ctx);
+}
+window.renderDashboard = renderDashboard;
+
+function loadDashboard() {
+  renderDashboard(document.getElementById('dashboard-tab'), {
+    mode: 'owner',
+    ownerId: currentUser.id,
+    weekOffset: 0,
+    canSchedule: true,
+    canPay: true,
+    canHoliday: true,
+    subscription: hasSubscription()
+  });
+}
+
+function shiftDashboardWeek(delta) {
+  if (!dashboardContext) return;
+  dashboardContext.weekOffset += delta;
+  if (dashboardContext.mode === 'manager') window.managerDashboardWeekOffset = dashboardContext.weekOffset;
+  fillDashboardCosts(dashboardContext);
+}
+window.shiftDashboardWeek = shiftDashboardWeek;
+
+let dashboardCostToken = 0;
+
+async function fillDashboardCosts(ctx) {
+  const box = document.getElementById('dashboard-costs');
+  if (!box || !ctx || !ctx.canSchedule) return;
+  const full = ctx.mode === 'manager' ? ctx.subscription !== false : hasSubscription();
+  if (!full) {
+    showPlanLock(box, { kind: 'full', feature: 'Scheduling', audience: ctx.mode === 'manager' ? 'manager' : 'owner' });
+    return;
+  }
+  const token = ++dashboardCostToken;
+  box.innerHTML = '<p>Loading…</p>';
+  try {
+    const week = getWeekRange(ctx.weekOffset || 0);
+    const dayDates = weekDayDates(week);
+    const loaded = await dashboardScheduleData(ctx, dayDates);
+    if (token !== dashboardCostToken) return;
+    if (loaded.error) return dashboardCardError(box, 'Staff costs', loaded.error);
+    const costs = scheduleWeekCosts(loaded.staff, loaded.schedules, dayDates, loaded.history);
+    const showMoney = !!ctx.canPay && !loaded.payError;
+    const today = ukTodayString();
+    const tiles = dayDates.map((date) => {
+      const when = date < today ? 'done' : (date === today ? 'today' : 'planned');
+      const label = when === 'done' ? '✓ Done' : (when === 'today' ? 'Today' : 'Planned');
+      const style = when === 'done'
+        ? 'background:#dcfce7; color:#166534;'
+        : (when === 'today' ? 'background:#fff; color:#1d4ed8; outline:2px solid #2563eb;' : 'background:#f8fafc; color:#334155;');
+      const money = showMoney ? `<div style="font-weight:700;">£${formatPay(costs.dayWages[date] || 0)}</div>` : '';
+      const heading = parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+      return `<div style="border-radius:8px; padding:0.45rem; ${style}">
+        <div style="font-size:0.75rem;">${esc(heading)}</div>
+        <div style="font-size:0.75rem; font-weight:700;">${label}</div>
+        <div style="font-size:0.85rem;">${costs.dayShifts[date] || 0} shifts</div>
+        <div style="font-size:0.85rem;">${formatHours(costs.dayHours[date] || 0)} hrs</div>
+        ${money}
+      </div>`;
+    }).join('');
+    const weekHours = dayDates.reduce((sum, date) => sum + (costs.dayHours[date] || 0), 0);
+    const moneyTotal = showMoney ? `<div>Week cost <strong>£${formatPay(costs.weekWage)}</strong></div>` : '';
+    const heading = (ctx.weekOffset || 0) === 0 ? "This week's staff costs" : 'Staff costs';
+    box.innerHTML = `
+      <div style="display:flex; align-items:center; gap:0.75rem; margin-bottom:0.75rem;">
+        <button type="button" id="dashboard-week-prev" aria-label="Previous week">←</button>
+        <h3 style="margin:0; flex:1; text-align:center;">${heading}</h3>
+        <button type="button" id="dashboard-week-next" aria-label="Next week">→</button>
+      </div>
+      <p style="text-align:center; color:#64748b; margin-top:0;">${esc(formatDate(week.start))} – ${esc(formatDate(week.end))}</p>
+      <div class="dashboard-days">${tiles}</div>
+      <div style="margin-top:0.75rem;">
+        ${moneyTotal}
+        <div>Week hours <strong>${formatHours(weekHours)}</strong></div>
+      </div>
+      ${showMoney ? '<p style="color:#94a3b8; font-size:0.8rem;">Scheduled shifts × pay rate. Excludes salaried staff, employer NI and pension.</p>' : '<p style="color:#94a3b8; font-size:0.8rem;">Scheduled hours only. Pay is hidden.</p>'}
+      ${loaded.payError ? `<p style="color:#b45309;">${esc(loaded.payError.message || 'Pay rates could not be loaded.')}</p>` : ''}
+      <div id="dashboard-forecast"></div>`;
+    const prev = document.getElementById('dashboard-week-prev');
+    const next = document.getElementById('dashboard-week-next');
+    if (prev) prev.onclick = () => shiftDashboardWeek(-1);
+    if (next) next.onclick = () => shiftDashboardWeek(1);
+    if (showMoney) fillDashboardForecast(ctx, mondayDateString(week.start), costs.weekWage, token);
+  } catch (err) {
+    dashboardCardError(box, "This week's staff costs", err);
+  }
+}
+
+async function dashboardScheduleData(ctx, dayDates) {
+  if (ctx.mode === 'manager') {
+    const staffError = typeof loadManagerStaff === 'function' ? await loadManagerStaff() : null;
+    if (staffError) return { error: staffError };
+    const sched = await db.from('schedules').select('name, date, start_time, end_time').eq('owner_id', ctx.ownerId).gte('date', dayDates[0]).lte('date', dayDates[6]);
+    if (sched.error) return { error: sched.error };
+    let staff = (managerStaff || []).map((person) => ({ ...person }));
+    let history = null;
+    let payError = null;
+    if (ctx.canPay) {
+      const payRes = await db.rpc('manager_pay_rates');
+      if (payRes.error) payError = payRes.error;
+      else {
+        let rows = payRes.data;
+        if (typeof rows === 'string') {
+          try { rows = JSON.parse(rows); } catch (e) { rows = []; }
+        }
+        if (!Array.isArray(rows)) rows = [];
+        const current = {};
+        history = [];
+        rows.forEach((row) => {
+          current[row.staff_id] = parseFloat(row.hourly_rate) || 0;
+          (Array.isArray(row.rates) ? row.rates : []).forEach((rate) => {
+            history.push({ staff_id: row.staff_id, hourly_rate: rate.hourly_rate, effective_from: rate.effective_from });
+          });
+        });
+        staff = staff.map((person) => ({ ...person, hourly_rate: current[person.id] || 0 }));
+      }
+    }
+    return { staff, schedules: sched.data || [], history, payError };
+  }
+  const staffRes = await db.from('staff').select('id, name, hourly_rate, holiday_booked, worker_type').eq('owner_id', ctx.ownerId).eq('archived', false).order('name');
+  if (staffRes.error) return { error: staffRes.error };
+  const sched = await db.from('schedules').select('name, date, start_time, end_time').eq('owner_id', ctx.ownerId).gte('date', dayDates[0]).lte('date', dayDates[6]);
+  if (sched.error) return { error: sched.error };
+  const rateRes = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', ctx.ownerId);
+  return {
+    staff: staffRes.data || [],
+    schedules: sched.data || [],
+    history: rateRes.error ? null : (rateRes.data || []),
+    payError: null
+  };
+}
+
+async function fillDashboardForecast(ctx, weekStart, weekWage, token) {
+  const host = document.getElementById('dashboard-forecast');
+  if (!host) return;
+  const existing = await db.from('revenue_forecasts').select('amount').eq('owner_id', ctx.ownerId).eq('week_start', weekStart).maybeSingle();
+  if (token !== dashboardCostToken) return;
+  if (existing.error) {
+    host.innerHTML = `<p style="color:#b45309;">${esc(existing.error.message || 'Could not load the forecast')}</p>`;
+    return;
+  }
+  const amount = existing.data ? existing.data.amount : null;
+  host.innerHTML = `
+    <label style="display:block; margin-top:0.75rem;">Forecast revenue this week (£)<br>
+      <span style="display:flex; gap:0.5rem; align-items:center; margin-top:0.35rem;">
+        <input id="dashboard-forecast-amount" type="number" min="0" step="0.01" value="${amount == null ? '' : esc(amount)}" style="width:140px; padding:0.4rem;">
+        <button type="button" id="dashboard-forecast-save">Save</button>
+        <span id="dashboard-forecast-note" role="status" aria-live="polite"></span>
+      </span>
+    </label>
+    <div id="dashboard-forecast-result" style="margin-top:0.6rem;"></div>`;
+  paintForecastResult(amount, weekWage);
+  const button = document.getElementById('dashboard-forecast-save');
+  if (button) button.onclick = () => saveDashboardForecast(ctx, weekStart, weekWage);
+}
+
+function paintForecastResult(amount, weekWage) {
+  const result = document.getElementById('dashboard-forecast-result');
+  if (!result) return;
+  const cost = Number(weekWage) || 0;
+  if (amount == null || amount === '') {
+    result.innerHTML = '<p style="color:#64748b;">Enter a forecast to see your staff-cost %.</p>';
+    return;
+  }
+  const forecast = Number(amount);
+  if (!Number.isFinite(forecast) || forecast < 0) {
+    result.innerHTML = '<p style="color:#b45309;">Enter a forecast of 0 or more.</p>';
+    return;
+  }
+  const left = forecast - cost;
+  if (forecast === 0) {
+    result.innerHTML = `<p>Staff cost: <strong>£${formatPay(cost)}</strong></p><p>Left after staff costs: <strong>£${formatPay(left)}</strong></p>`;
+    return;
+  }
+  const costPct = (cost / forecast) * 100;
+  const leftPct = (left / forecast) * 100;
+  result.innerHTML = `<p>Staff cost: <strong>£${formatPay(cost)}</strong> = ${costPct.toFixed(1)}% of forecast revenue</p><p>Left after staff costs: <strong>£${formatPay(left)}</strong> (${leftPct.toFixed(1)}%)</p>`;
+}
+
+async function saveDashboardForecast(ctx, weekStart, weekWage) {
+  const input = document.getElementById('dashboard-forecast-amount');
+  const note = document.getElementById('dashboard-forecast-note');
+  const raw = input ? input.value.trim() : '';
+  const amount = raw === '' ? NaN : Number(raw);
+  if (!Number.isFinite(amount) || amount < 0) {
+    if (note) note.textContent = 'Enter 0 or more';
+    return;
+  }
+  const saved = await db.from('revenue_forecasts').upsert({
+    owner_id: ctx.ownerId,
+    week_start: weekStart,
+    amount,
+    updated_by: currentUser && currentUser.id,
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'owner_id,week_start' });
+  if (saved.error) {
+    if (note) note.textContent = saved.error.message || 'Could not save';
+    return;
+  }
+  if (note) {
+    note.textContent = 'Saved';
+    note.style.color = '#166534';
+    note.style.fontWeight = '700';
+  }
+  paintForecastResult(amount, weekWage);
+}
+
+function mondayDateString(date) {
+  const day = date.getDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  const monday = new Date(date.getFullYear(), date.getMonth(), date.getDate() + diff);
+  return toDateString(monday);
+}
+
+async function fillDashboardUpcoming(ctx) {
+  const box = document.getElementById('dashboard-upcoming');
+  if (!box) return;
+  try {
+    const res = await db.rpc('dashboard_upcoming', { p_owner: ctx.ownerId, p_days: 14 });
+    if (res.error) return dashboardCardError(box, 'Coming up', res.error);
+    const allowHoliday = ctx.mode === 'manager' ? (ctx.canHoliday && ctx.subscription !== false) : hasSubscription();
+    const rows = (res.data || []).filter((row) => row.kind === 'birthday' || (row.kind === 'holiday' && allowHoliday));
+    rows.sort((a, b) => String(a.event_date).localeCompare(String(b.event_date)) || String(a.staff_name).localeCompare(String(b.staff_name)));
+    const groups = [];
+    rows.forEach((row) => {
+      const key = String(row.event_date || '').slice(0, 10);
+      let group = groups.find((item) => item.key === key);
+      if (!group) {
+        group = { key, items: [] };
+        groups.push(group);
+      }
+      group.items.push(row);
+    });
+    const body = groups.length
+      ? groups.map((group) => `
+        <h4 style="margin:0.8rem 0 0.25rem;">${esc(upcomingHeading(group.key))}</h4>
+        ${group.items.map((row) => {
+          if (row.kind === 'holiday') {
+            const until = row.end_date ? shortUkDate(String(row.end_date).slice(0, 10)) : shortUkDate(group.key);
+            return `<div>🌴 ${esc(row.staff_name)} on holiday until ${esc(until)}</div>`;
+          }
+          return `<div>🎂 ${esc(row.staff_name)}'s birthday</div>`;
+        }).join('')}
+      `).join('')
+      : '<p style="color:#64748b;">Nothing in the next 14 days.</p>';
+    box.innerHTML = `<h3 style="margin-top:0;">Coming up</h3>${body}`;
+  } catch (err) {
+    dashboardCardError(box, 'Coming up', err);
+  }
+}
+
 async function loadSchedule() {
   const week = getWeekRange(currentWeekOffset);
   const dayDates = [];
@@ -5911,9 +6256,9 @@ async function loadSchedule() {
           <th style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center;">Actions</th>
         </tr></thead>
         <tbody>`;
-  let grandTotalWage = 0;
-  const dayWages = {};
-  dayDates.forEach(date => { dayWages[date] = 0; });
+  const scheduleCosts = scheduleWeekCosts(staff || [], schedules || [], dayDates, window._payRateHistory);
+  const dayWages = scheduleCosts.dayWages;
+  const grandTotalWage = scheduleCosts.weekWage;
   (staff || []).forEach(s => {
     let totalHours = 0;
     table += `<tr data-id="${s.id}" data-name="${s.name}" data-rate="${parseFloat(s.hourly_rate) || 0}" data-worker="${esc(s.worker_type || '')}"><td style="border:1px solid #e2e8f0; padding:0.5rem; font-weight:600;">${s.name}</td>`;
@@ -5930,9 +6275,7 @@ async function loadSchedule() {
           const end = shift.end_time || '';
           const shiftHours = hoursBetween(start, end);
           const shown = shownHours(shiftHours);
-          const dayRate = rateForDay(window._payRateHistory, s.id, date, parseFloat(s.hourly_rate) || 0);
           totalHours += shown;
-          if (isHourlyWorker(s.worker_type)) dayWages[date] += shown * dayRate;
           table += `<div class="shift-slot" style="display:inline-block; margin:0 2px;">
             <div style="font-size:0.65rem; color:#94a3b8;">Shift</div>
             <input type="time" lang="en-GB" class="shift-start shift-time" data-date="${date}" value="${start}">
@@ -5954,7 +6297,6 @@ async function loadSchedule() {
         wage += shownHours(hoursBetween(shift.start_time, shift.end_time)) * rateForDay(window._payRateHistory, s.id, date, rate);
       });
     });
-    if (isHourlyWorker(s.worker_type)) grandTotalWage += wage;
     const wageLabel = isHourlyWorker(s.worker_type)
       ? '£' + wage.toFixed(2)
       : (s.worker_type === 'salaried' ? 'Salaried' : (s.worker_type ? esc(s.worker_type) : 'Not set'));

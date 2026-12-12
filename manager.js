@@ -3,6 +3,7 @@ let managerBusiness = null;
 let managerStaff = [];
 let managerTab = '';
 let managerWeekOffset = 0;
+let managerDashboardWeekOffset = 0;
 let managerPayReady = true;
 let managerShiftNote = '';
 let managerShiftNoteOk = true;
@@ -20,6 +21,7 @@ const MANAGER_PERMS = [
 ];
 
 const MANAGER_TAB_ICONS = {
+  dashboard: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   employees: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.2 19.2c1.3-3.1 3.6-4.6 6.8-4.6s5.5 1.5 6.8 4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
   schedule: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5.5" width="16" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 10h16M8 3.5v4M16 3.5v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
   timesheets: '<svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v4.5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
@@ -113,7 +115,7 @@ async function showManagerHome() {
   managerBusiness = !business.error && business.data ? business.data : { id: managerAccess.owner_id, shop_name: 'Business' };
   showManagerScreen();
   const tabs = document.getElementById('manager-tabs');
-  const allowed = MANAGER_PERMS.filter(([key]) => key !== 'pay' && managerPerm(key));
+  const allowed = [['dashboard', 'Dashboard']].concat(MANAGER_PERMS.filter(([key]) => key !== 'pay' && managerPerm(key)));
   if (!managerTab || !allowed.some(([key]) => key === managerTab)) managerTab = allowed.length ? allowed[0][0] : '';
   if (tabs) {
     tabs.innerHTML = allowed.map(([key, label]) => `
@@ -139,6 +141,10 @@ async function showManagerHome() {
   panel.innerHTML = `<p style="color:#64748b; margin:0 0 1rem;">${shop} · ${who}. ${hidden}</p><div id="manager-body">Loading…</div>`;
   const access = typeof managerPlanAccess === 'function' ? managerPlanAccess(managerBusiness) : null;
   const body = document.getElementById('manager-body');
+  if (managerTab === 'dashboard' && access && !access.paid) {
+    if (typeof showPlanLock === 'function') showPlanLock(body, { kind: 'essentials', audience: 'manager' });
+    return;
+  }
   if ((managerTab === 'employees' || managerTab === 'timesheets') && access && !access.paid) {
     if (typeof showPlanLock === 'function') showPlanLock(body, { kind: 'essentials', audience: 'manager' });
     return;
@@ -148,7 +154,8 @@ async function showManagerHome() {
     if (typeof showPlanLock === 'function') showPlanLock(body, { kind: 'full', feature, audience: 'manager' });
     return;
   }
-  if (managerTab === 'employees') await renderManagerEmployees();
+  if (managerTab === 'dashboard') await renderManagerDashboard();
+  else if (managerTab === 'employees') await renderManagerEmployees();
   else if (managerTab === 'schedule') await renderManagerSchedule();
   else if (managerTab === 'timesheets') await renderManagerTimesheets();
   else if (managerTab === 'holiday') await renderManagerHoliday();
@@ -173,6 +180,21 @@ async function loadManagerStaff() {
 
 function managerSelf(id) {
   return managerAccess && managerAccess.self_staff_id && String(managerAccess.self_staff_id) === String(id);
+}
+
+async function renderManagerDashboard() {
+  const body = document.getElementById('manager-body');
+  if (!body || typeof renderDashboard !== 'function') return;
+  const access = typeof managerPlanAccess === 'function' ? managerPlanAccess(managerBusiness) : null;
+  renderDashboard(body, {
+    mode: 'manager',
+    ownerId: managerOwnerId(),
+    weekOffset: window.managerDashboardWeekOffset || managerDashboardWeekOffset,
+    canSchedule: managerPerm('schedule'),
+    canPay: managerPerm('pay'),
+    canHoliday: managerPerm('holiday'),
+    subscription: !access || !!access.subscription
+  });
 }
 
 async function renderManagerEmployees() {
@@ -249,7 +271,6 @@ async function editManagerStaff(id) {
   const box = document.getElementById('manager-staff-edit');
   if (!s || !box) return;
   const self = managerSelf(s.id);
-  const dob = s.dob ? String(s.dob).slice(0, 10) : '';
   const photo = typeof staffPhotoSrc === 'function' ? await staffPhotoSrc(s.photo_url) : '';
   box.innerHTML = `
     <h4 style="margin-bottom:0.5rem;">${esc(s.name)}</h4>
@@ -258,7 +279,6 @@ async function editManagerStaff(id) {
       <label>Name<br><input id="mgr-name" value="${esc(s.name || '')}" required style="width:100%;"></label>
       <label>PIN<br><input id="mgr-pin" value="${esc(s.pin || '')}" maxlength="4" required style="width:100%;"></label>
       <label>Phone<br><input id="mgr-phone" value="${esc(s.phone || '')}" style="width:100%;"></label>
-      <label>Date of birth<br><input id="mgr-dob" type="date" value="${esc(dob)}" style="width:100%;"></label>
       <label>Address<br><input id="mgr-address" value="${esc(s.address || '')}" style="width:100%;"></label>
       <label>Pay type<br>
         <select id="mgr-type" ${self ? 'disabled' : ''} style="width:100%;">
@@ -308,7 +328,6 @@ async function saveManagerStaff(e, id) {
     name: document.getElementById('mgr-name').value.trim(),
     pin,
     phone: document.getElementById('mgr-phone').value.trim(),
-    dob: document.getElementById('mgr-dob').value,
     address: document.getElementById('mgr-address').value.trim()
   };
   const typeEl = document.getElementById('mgr-type');
