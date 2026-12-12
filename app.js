@@ -1672,7 +1672,8 @@ function showMemberPortal(staff) {
       <p style="color:#64748b;">Contact your manager if you need to update any details.</p>`;
   }
   content.innerHTML = `
-    <h2>${staff.name}</h2>
+    <h2>${esc(staff.name)}</h2>
+    <div id="member-news"></div>
     <div id="member-remote-clock"></div>
     <div style="margin:1rem 0; padding:0.9rem 1rem; border:1px solid #e2e8f0; border-radius:8px; max-width:420px; text-align:left;">
       <strong>Clock-in code</strong>
@@ -1707,6 +1708,7 @@ function showMemberPortal(staff) {
   }
   document.getElementById('member-pin-form').onsubmit = (e) => updateMyPin(e, staff.id);
   loadMemberRemoteClock();
+  loadMemberNews();
   loadMemberHolidayRequests(staff);
   loadMemberDocuments(staff);
   loadMemberShifts(staff.name);
@@ -5949,11 +5951,13 @@ function renderDashboard(host, ctx) {
     <div class="dashboard-grid">
       ${ctx.canSchedule ? '<section id="dashboard-costs" class="dashboard-card dashboard-span"><p>Loading…</p></section>' : ''}
       <section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>
-      <section id="dashboard-news" class="dashboard-card" hidden></section>
-      <section id="dashboard-activity" class="dashboard-card" hidden></section>
+      ${(ctx.mode === 'owner' || ctx.canEmployees) ? '<section id="dashboard-news" class="dashboard-card"><p>Loading…</p></section>' : ''}
+      <section id="dashboard-activity" class="dashboard-card"><p>Loading…</p></section>
     </div>`;
   if (ctx.canSchedule) fillDashboardCosts(ctx);
   fillDashboardUpcoming(ctx);
+  if (ctx.mode === 'owner' || ctx.canEmployees) fillDashboardNews(ctx);
+  fillDashboardActivity(ctx);
 }
 window.renderDashboard = renderDashboard;
 
@@ -5965,6 +5969,8 @@ function loadDashboard() {
     canSchedule: true,
     canPay: true,
     canHoliday: true,
+    canEmployees: true,
+    canDocuments: true,
     subscription: hasSubscription()
   });
 }
@@ -6202,6 +6208,231 @@ async function fillDashboardUpcoming(ctx) {
     box.innerHTML = `<h3 style="margin-top:0;">Coming up</h3>${body}`;
   } catch (err) {
     dashboardCardError(box, 'Coming up', err);
+  }
+}
+
+function newsFull(ctx) {
+  if (!ctx) return hasSubscription();
+  return ctx.mode === 'manager' ? ctx.subscription !== false : hasSubscription();
+}
+
+function newsStatusLabel(row) {
+  if (row.archived_at) return 'Archived';
+  if (!row.published_at) return 'Draft';
+  if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return 'Expired';
+  return 'Published ' + formatStamp(row.published_at);
+}
+
+function newsPlain(text) {
+  return `<span style="white-space:pre-wrap;">${esc(text || '')}</span>`;
+}
+
+async function loadMemberNews() {
+  const box = document.getElementById('member-news');
+  if (!box) return;
+  box.innerHTML = '';
+  const res = await db.from('staff_news')
+    .select('id, title, body, published_at, expires_at, archived_at')
+    .order('published_at', { ascending: false })
+    .limit(10);
+  if (res.error || !res.data) return;
+  const rows = res.data.filter((row) => {
+    if (!row.published_at || row.archived_at) return false;
+    if (new Date(row.published_at).getTime() > Date.now()) return false;
+    if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return false;
+    return true;
+  }).slice(0, 10);
+  if (!rows.length) return;
+  box.innerHTML = `
+    <div style="margin:1rem 0; padding:0.9rem 1rem; border:1px solid #e2e8f0; border-radius:8px; max-width:560px; text-align:left;">
+      <strong>News</strong>
+      ${rows.map((row) => `
+        <div style="margin-top:0.75rem;">
+          <div style="font-weight:700;">${newsPlain(row.title)}</div>
+          <div style="color:#64748b; font-size:0.8rem;">${esc(formatStamp(row.published_at))}</div>
+          <div style="margin-top:0.25rem;">${newsPlain(row.body)}</div>
+        </div>
+      `).join('')}
+    </div>`;
+}
+
+async function fillDashboardNews(ctx) {
+  const box = document.getElementById('dashboard-news');
+  if (!box) return;
+  if (ctx.mode === 'manager' && !ctx.canEmployees) {
+    box.remove();
+    return;
+  }
+  if (!newsFull(ctx)) {
+    showPlanLock(box, { kind: 'full', feature: 'Staff news', audience: ctx.mode === 'manager' ? 'manager' : 'owner' });
+    return;
+  }
+  box.innerHTML = '<p>Loading…</p>';
+  try {
+    const res = await db.from('staff_news')
+      .select('id, title, body, published_at, expires_at, archived_at, created_at')
+      .eq('owner_id', ctx.ownerId)
+      .order('created_at', { ascending: false })
+      .limit(20);
+    if (res.error) return dashboardCardError(box, 'Staff news', res.error);
+    paintDashboardNews(ctx, res.data || []);
+  } catch (err) {
+    dashboardCardError(box, 'Staff news', err);
+  }
+}
+
+function paintDashboardNews(ctx, rows) {
+  const box = document.getElementById('dashboard-news');
+  if (!box) return;
+  const list = rows.length
+    ? rows.map((row) => `
+      <article style="border-top:1px solid #e2e8f0; padding:0.7rem 0;">
+        <strong>${newsPlain(row.title)}</strong>
+        <div style="color:#64748b; font-size:0.8rem;">${esc(newsStatusLabel(row))}</div>
+        <div style="margin:0.35rem 0;">${newsPlain(row.body)}</div>
+        <button type="button" data-news-edit="${esc(row.id)}" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Edit</button>
+        ${row.archived_at ? '' : `<button type="button" data-news-archive="${esc(row.id)}" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>`}
+      </article>
+    `).join('')
+    : '<p style="color:#64748b;">No news posts yet.</p>';
+  box.innerHTML = `
+    <h3 style="margin-top:0;">Staff news</h3>
+    <form id="dashboard-news-form" style="display:flex; flex-direction:column; gap:0.45rem; max-width:520px;">
+      <input type="hidden" id="news-id" value="">
+      <input id="news-title" maxlength="120" required placeholder="Title" style="padding:0.45rem;">
+      <textarea id="news-body" maxlength="2000" required placeholder="Message" style="min-height:90px; padding:0.45rem;"></textarea>
+      <label>Show until (optional)<br><input id="news-until" type="date"></label>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <button type="button" id="news-publish">Publish now</button>
+        <button type="button" id="news-draft" style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Save as draft</button>
+      </div>
+      <p id="news-note" role="status" style="min-height:1.2em; margin:0;"></p>
+    </form>
+    <div id="dashboard-news-list">${list}</div>`;
+  box.querySelector('#news-publish').onclick = () => saveDashboardNews(ctx, true);
+  box.querySelector('#news-draft').onclick = () => saveDashboardNews(ctx, false);
+  box.querySelectorAll('[data-news-edit]').forEach((btn) => {
+    btn.onclick = () => {
+      const row = rows.find((item) => String(item.id) === btn.getAttribute('data-news-edit'));
+      if (!row) return;
+      box.querySelector('#news-id').value = row.id;
+      box.querySelector('#news-title').value = row.title || '';
+      box.querySelector('#news-body').value = row.body || '';
+      box.querySelector('#news-until').value = row.expires_at ? String(row.expires_at).slice(0, 10) : '';
+    };
+  });
+  box.querySelectorAll('[data-news-archive]').forEach((btn) => {
+    btn.onclick = () => archiveDashboardNews(ctx, btn.getAttribute('data-news-archive'));
+  });
+}
+
+function newsUntilStamp(value) {
+  if (!value) return null;
+  return new Date(value + 'T23:59:59').toISOString();
+}
+
+async function saveDashboardNews(ctx, publish) {
+  const note = document.getElementById('news-note');
+  const title = (document.getElementById('news-title').value || '').trim();
+  const body = (document.getElementById('news-body').value || '').trim();
+  const until = document.getElementById('news-until').value;
+  const id = document.getElementById('news-id').value;
+  if (!title || title.length > 120 || !body || body.length > 2000) {
+    if (note) note.textContent = 'Enter a title and a message.';
+    return;
+  }
+  const payload = {
+    title,
+    body,
+    expires_at: newsUntilStamp(until),
+    published_at: publish ? new Date().toISOString() : null,
+    archived_at: null
+  };
+  let saved;
+  if (id) {
+    saved = await db.from('staff_news').update(payload).eq('id', id).eq('owner_id', ctx.ownerId);
+  } else {
+    saved = await db.from('staff_news').insert({ ...payload, owner_id: ctx.ownerId, created_by: currentUser.id });
+  }
+  if (saved.error) {
+    if (note) note.textContent = saved.error.message || 'Could not save';
+    return;
+  }
+  fillDashboardNews(ctx);
+}
+
+async function archiveDashboardNews(ctx, id) {
+  if (!(await appConfirm('Archive this news post? Staff will no longer see it.'))) return;
+  const saved = await db.from('staff_news').update({ archived_at: new Date().toISOString() }).eq('id', id).eq('owner_id', ctx.ownerId);
+  if (saved.error) return alert(saved.error.message || 'Could not archive');
+  fillDashboardNews(ctx);
+}
+
+function activityWhen(iso) {
+  const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return '';
+  const mins = Math.round((Date.now() - then) / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return mins === 1 ? '1 minute ago' : mins + ' minutes ago';
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return hours === 1 ? '1 hour ago' : hours + ' hours ago';
+  const days = Math.round(hours / 24);
+  return days === 1 ? '1 day ago' : days + ' days ago';
+}
+
+function activityExact(iso) {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  return date.toLocaleString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function activitySeenKey() {
+  return 'timerogue-activity-seen:' + (currentUser && currentUser.id ? currentUser.id : '');
+}
+
+async function fillDashboardActivity(ctx) {
+  const box = document.getElementById('dashboard-activity');
+  if (!box) return;
+  box.innerHTML = '<p>Loading…</p>';
+  try {
+    const res = await db.rpc('business_activity', { p_owner: ctx.ownerId, p_limit: 50 });
+    if (res.error) return dashboardCardError(box, 'Activity', res.error);
+    const rows = res.data || [];
+    let last = '';
+    try { last = localStorage.getItem(activitySeenKey()) || ''; } catch (err) { last = ''; }
+    const fresh = [];
+    const older = [];
+    rows.forEach((row) => {
+      if (last && new Date(row.occurred_at).getTime() > new Date(last).getTime()) fresh.push(row);
+      else older.push(row);
+    });
+    const line = (row) => {
+      const holiday = row.kind === 'holiday_request' && (ctx.mode === 'owner' || ctx.canHoliday);
+      const docs = (row.kind === 'document_opened' || row.kind === 'document_uploaded') && ctx.mode === 'owner' && row.staff_id;
+      const link = holiday
+        ? '<button type="button" data-activity="holiday" style="background:transparent; color:#2563eb; border:none; padding:0;">Open holiday</button>'
+        : (docs ? `<button type="button" data-activity-staff="${esc(row.staff_id)}" style="background:transparent; color:#2563eb; border:none; padding:0;">Open documents</button>` : '');
+      return `<div style="padding:0.45rem 0; border-top:1px solid #e2e8f0;">
+        <div><strong>${esc(row.staff_name || 'Employee')}</strong> ${esc(row.detail || '')}</div>
+        <div style="color:#64748b; font-size:0.8rem;" title="${esc(activityExact(row.occurred_at))}">${esc(activityWhen(row.occurred_at))}</div>
+        ${link}
+      </div>`;
+    };
+    const freshBlock = fresh.length ? `<h4 style="margin:0.5rem 0 0.2rem;">New since your last visit</h4>${fresh.map(line).join('')}` : '';
+    const olderBlock = older.length ? older.map(line).join('') : (fresh.length ? '' : '<p style="color:#64748b;">No new activity in the last 30 days.</p>');
+    box.innerHTML = `<h3 style="margin-top:0;">Activity</h3>${freshBlock}${olderBlock}`;
+    box.querySelectorAll('[data-activity="holiday"]').forEach((btn) => {
+      btn.onclick = () => {
+        if (ctx.mode === 'manager' && typeof openManagerSection === 'function') openManagerSection('holiday');
+        else document.querySelector('#admin-screen .tab[data-tab="holiday"]')?.click();
+      };
+    });
+    box.querySelectorAll('[data-activity-staff]').forEach((btn) => {
+      btn.onclick = () => openEmployeeProfile(btn.getAttribute('data-activity-staff'));
+    });
+    try { localStorage.setItem(activitySeenKey(), new Date().toISOString()); } catch (err) { /* the feed still shows */ }
+  } catch (err) {
+    dashboardCardError(box, 'Activity', err);
   }
 }
 

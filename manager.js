@@ -182,6 +182,12 @@ function managerSelf(id) {
   return managerAccess && managerAccess.self_staff_id && String(managerAccess.self_staff_id) === String(id);
 }
 
+function openManagerSection(name) {
+  managerTab = name;
+  showManagerHome();
+}
+window.openManagerSection = openManagerSection;
+
 async function renderManagerDashboard() {
   const body = document.getElementById('manager-body');
   if (!body || typeof renderDashboard !== 'function') return;
@@ -193,6 +199,8 @@ async function renderManagerDashboard() {
     canSchedule: managerPerm('schedule'),
     canPay: managerPerm('pay'),
     canHoliday: managerPerm('holiday'),
+    canEmployees: managerPerm('employees'),
+    canDocuments: managerPerm('documents'),
     subscription: !access || !!access.subscription
   });
 }
