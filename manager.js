@@ -209,6 +209,7 @@ async function renderManagerEmployees() {
     return;
   }
   const photoSrc = {};
+  const portal = typeof loadPortalStatuses === 'function' ? await loadPortalStatuses() : null;
   await Promise.all(managerStaff.map(async (person) => {
     photoSrc[person.id] = typeof staffPhotoSrc === 'function' ? await staffPhotoSrc(person.photo_url) : '';
   }));
@@ -217,6 +218,7 @@ async function renderManagerEmployees() {
       ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;"></div>'}
       <div>
       <button type="button" data-edit-staff="${esc(s.id)}" style="background:transparent; color:#0f172a; border:none; padding:0; font-weight:700;">${esc(s.name)}</button>
+      ${typeof portalStatusBadge === 'function' ? portalStatusBadge(portal, s.id) : ''}
       <div style="color:#64748b; font-size:0.85rem;">${esc(s.worker_type || 'Pay type not set')}${s.email ? ' · ' + esc(s.email) : ''}${managerSelf(s.id) ? ' · this is you' : ''}</div>
       </div>
     </div>

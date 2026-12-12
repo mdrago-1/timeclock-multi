@@ -3914,6 +3914,53 @@ async function uploadLogo(e) {
   updateShopLogo();
 }
 
+async function loadPortalStatuses() {
+  try {
+    const res = await db.rpc('staff_portal_status');
+    if (res.error) return null;
+    const byId = {};
+    (res.data || []).forEach((row) => { byId[String(row.staff_id)] = row; });
+    return byId;
+  } catch (err) {
+    return null;
+  }
+}
+
+function portalStatusBadge(map, staffId) {
+  if (!map) return '';
+  const row = map[String(staffId)];
+  if (!row || row.status === 'not_invited') {
+    return '<span style="color:#94a3b8; font-size:0.75rem; margin-left:0.45rem;" title="No portal invite sent yet.">Not invited</span>';
+  }
+  if (row.status === 'active') {
+    const when = row.activated_at ? formatStamp(row.activated_at) : '';
+    const title = when ? `Joined the portal on ${when}.` : 'Joined the portal.';
+    return `<span title="${esc(title)}" style="color:#16a34a; font-size:0.75rem; margin-left:0.45rem; white-space:nowrap;">Active ✓</span>`;
+  }
+  if (row.status === 'invited') {
+    const when = row.invited_at ? formatStamp(row.invited_at) : '';
+    const title = when
+      ? `Invite sent ${when}. Waiting for them to set a password and log in.`
+      : 'Invite sent. Waiting for them to set a password and log in.';
+    return `<span title="${esc(title)}" style="display:inline-block; background:#fef3c7; color:#92400e; font-size:0.75rem; margin-left:0.45rem; padding:0.1rem 0.45rem; border-radius:999px; white-space:nowrap;">Invited</span>`;
+  }
+  return '';
+}
+
+function portalStatusNote(map, staffId) {
+  if (!map) return '<p id="invite-sent-note" style="min-height:1.2em;"></p>';
+  const row = map[String(staffId)];
+  if (!row || row.status === 'not_invited') {
+    return '<p id="invite-sent-note" style="color:#94a3b8; font-size:0.85rem; min-height:1.2em;">Not invited</p>';
+  }
+  if (row.status === 'active') {
+    const when = row.activated_at ? formatStamp(row.activated_at) : '';
+    return `<p id="invite-sent-note" style="color:#16a34a; font-size:0.85rem; min-height:1.2em;">Active since ${esc(when)} ✓</p>`;
+  }
+  const when = row.invited_at ? formatStamp(row.invited_at) : '';
+  return `<p id="invite-sent-note" style="color:#92400e; font-size:0.85rem; min-height:1.2em;">Invited${when ? ' ' + esc(when) : ''}</p>`;
+}
+
 async function loadStaff() {
   const { data: staff } = await db.from('staff').select('*').eq('owner_id', currentUser.id).eq('archived', false).order('name');
   const tab = document.getElementById('staff-tab');
@@ -3948,6 +3995,7 @@ async function loadStaff() {
     document.getElementById('show-add-staff').style.display = 'inline-block';
   };
   const photoSrc = {};
+  const portal = await loadPortalStatuses();
   await Promise.all((staff || []).map(async (person) => {
     photoSrc[person.id] = await staffPhotoSrc(person.photo_url);
   }));
@@ -3956,6 +4004,7 @@ async function loadStaff() {
     <div class="staff-item" onclick="openEmployeeProfile('${s.id}')" style="cursor:pointer;">
       ${photoSrc[s.id] ? `<img src="${esc(photoSrc[s.id])}" alt="" style="width:40px;height:40px;border-radius:50%;object-fit:cover;margin-right:0.5rem;">` : '<div style="width:40px;height:40px;border-radius:50%;background:#e2e8f0;margin-right:0.5rem;"></div>'}
       <span>${s.name}</span>
+      ${portalStatusBadge(portal, s.id)}
       ${s.starter_form_completed ? '<span style="color:#16a34a; font-size:0.8rem; margin-left:0.5rem;">Form done</span>' : ''}
       <button onclick="event.stopPropagation(); archiveStaff('${s.id}')">Archive</button>
     </div>
@@ -3976,6 +4025,7 @@ async function addStaff(e) {
 
 async function loadArchived() {
   const { data: staff } = await db.from('staff').select('*').eq('owner_id', currentUser.id).eq('archived', true).order('name');
+  const portal = await loadPortalStatuses();
   const tab = document.getElementById('staff-tab');
   tab.innerHTML = `
     <h3>Archived Employees</h3>
@@ -3984,6 +4034,7 @@ async function loadArchived() {
       ${staff?.map(s => `
         <div class="staff-item" style="display:flex; align-items:center; gap:0.75rem; padding:0.5rem 0;">
           <span>${s.name}</span>
+          ${portalStatusBadge(portal, s.id)}
           <button onclick="reinstateStaff('${s.id}')" style="margin-left:auto;">Reinstate</button>
         </div>
       `).join('') || '<p>No archived employees</p>'}
@@ -4103,6 +4154,7 @@ async function openEmployeeProfile(staffId) {
   }
   const { data: staff } = await db.from('staff').select('*').eq('id', staffId).single();
   const { data: docs } = await db.from('documents').select('*').eq('staff_id', staffId).order('uploaded_at', { ascending: false });
+  const portal = await loadPortalStatuses();
   const [first = '', ...rest] = (staff.name || '').split(' ');
   const last = rest.join(' ');
   const tab = document.getElementById('staff-tab');
@@ -4143,7 +4195,7 @@ async function openEmployeeProfile(staffId) {
       <button type="submit">Save Details</button>
     </form>
     <button type="button" id="send-invite-btn" style="margin-top:1rem;">Send Invite / Reset Password</button>
-    <p id="invite-sent-note" style="color:#16a34a; font-size:0.85rem; min-height:1.2em;">${staff.starter_form_data?.invite_sent_at ? 'Invite sent at ' + formatStamp(staff.starter_form_data.invite_sent_at) : ''}</p>
+    ${portalStatusNote(portal, staffId)}
     ${staff.starter_form_completed ? renderStarterFormMirror(staff.starter_form_data, staff.starter_form_completed_at) : ''}
     <h4 style="margin-top:2rem;">Documents</h4>
     <div id="docs-list">${docsHtml}</div>

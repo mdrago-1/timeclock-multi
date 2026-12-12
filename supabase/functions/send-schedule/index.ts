@@ -418,7 +418,13 @@ Deno.serve(async (req) => {
         "",
         "Enter that code, choose a password, then log in to the member portal. If it has expired, ask your manager to send the invite again.",
       ].join("\n");
-      return json(req, await sendResend(staff.email, "Your Time Rogue employee portal", inviteHtml, inviteText));
+      const sent = await sendResend(staff.email, "Your Time Rogue employee portal", inviteHtml, inviteText);
+      const stamped = await admin
+        .from("staff")
+        .update({ portal_invited_at: new Date().toISOString() })
+        .eq("id", staff.id);
+      if (stamped.error) console.error("portal_invited_at", stamped.error.message);
+      return json(req, sent);
     }
 
     if (body.action === "shifts") {
