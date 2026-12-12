@@ -704,6 +704,65 @@ async function renderManagerDocuments() {
     canUnshare: false,
     reload: renderManagerDocuments
   });
+  if (!managerPerm('documents') || !body) return;
+  const share = document.createElement('div');
+  share.style.marginTop = '2rem';
+  if (!managerDocumentsOpen()) {
+    share.innerHTML = '<h3>Share a document with one employee</h3><p style="color:#64748b; font-size:0.9rem;">Sharing new documents is included with the monthly plan. Documents already shared stay in the employee portal.</p>';
+    body.appendChild(share);
+    return;
+  }
+  const active = managerStaff.filter((person) => !person.archived);
+  if (!active.length) {
+    share.innerHTML = '<h3>Share a document with one employee</h3><p style="color:#64748b;">No employees to share with yet.</p>';
+    body.appendChild(share);
+    return;
+  }
+  const emailField = window.DOCUMENT_EMAIL_NOTICE_ENABLED
+    ? '<label style="font-size:0.9rem;"><input type="checkbox" id="mgr-one-email"> Also email a notice</label>'
+    : '';
+  share.innerHTML = `
+    <h3>Share a document with one employee</h3>
+    <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Only that employee will see it in their portal. Right to work, P45, and photo ID cannot be shared.</p>
+    <form id="manager-one-doc" style="display:flex; flex-direction:column; gap:0.5rem; max-width:420px;">
+      <select id="mgr-one-staff" required>
+        <option value="">Choose an employee</option>
+        ${active.map((person) => `<option value="${esc(person.id)}">${esc(person.name)}</option>`).join('')}
+      </select>
+      <select id="mgr-one-type">
+        <option value="contract">Contract</option>
+        <option value="written_statement">Written statement</option>
+        <option value="other">Other</option>
+      </select>
+      <input id="mgr-one-title" placeholder="Title (optional)">
+      <input id="mgr-one-file" type="file" required>
+      ${emailField}
+      <button type="submit">Share a document</button>
+    </form>
+  `;
+  body.appendChild(share);
+  document.getElementById('manager-one-doc').onsubmit = async (e) => {
+    e.preventDefault();
+    const chosen = document.getElementById('mgr-one-staff').value;
+    const person = active.find((row) => String(row.id) === String(chosen));
+    const file = document.getElementById('mgr-one-file').files[0];
+    if (!person) return alert('Choose an employee');
+    const emailBox = document.getElementById('mgr-one-email');
+    const result = await submitSharedStaffDocument({
+      staffId: person.id,
+      staffName: person.name,
+      ownerId: managerOwnerId(),
+      type: document.getElementById('mgr-one-type').value,
+      title: document.getElementById('mgr-one-title').value.trim(),
+      file,
+      emailNotice: !!(window.DOCUMENT_EMAIL_NOTICE_ENABLED && emailBox && emailBox.checked),
+      sharedBy: currentUser && currentUser.id
+    });
+    if (!result || result.cancelled) return;
+    if (result.error) return alert(result.error);
+    alert(result.message);
+    renderManagerDocuments();
+  };
 }
 
 function managerDocumentsOpen() {
@@ -718,10 +777,14 @@ async function fillManagerStaffDocuments(staff) {
   const ownerId = managerOwnerId();
   const listed = await db.from('documents').select('*').eq('owner_id', ownerId).eq('staff_id', staff.id).order('uploaded_at', { ascending: false });
   const visible = (listed.data || []).filter(managerDocAllowed);
-  const canShare = managerDocumentsOpen();
+  const canShare = managerDocumentsOpen() && !staff.archived;
+  const emailField = window.DOCUMENT_EMAIL_NOTICE_ENABLED
+    ? '<label style="font-size:0.9rem;"><input type="checkbox" id="mgr-share-email"> Also email a notice</label>'
+    : '';
   host.innerHTML = `
     <h4 style="margin-top:1.5rem;">Documents</h4>
     ${listed.error ? `<p style="color:#b45309;">${esc(listed.error.message || 'Could not load documents')}</p>` : (typeof profileDocumentsHtml === 'function' ? profileDocumentsHtml(visible) : '')}
+    ${staff.archived ? '<p style="color:#64748b; font-size:0.9rem;">This employee is archived. Reinstate them to share documents.</p>' : ''}
     ${canShare ? `
       <h4 style="margin-top:1rem;">Share a document with ${esc(staff.name)}</h4>
       <p style="color:#64748b; font-size:0.9rem;">Only ${esc(staff.name)} will see this in their portal. Right to work, P45, and photo ID cannot be shared.</p>
@@ -733,10 +796,10 @@ async function fillManagerStaffDocuments(staff) {
         </select>
         <input id="mgr-share-title" placeholder="Title (optional)">
         <input id="mgr-share-file" type="file" required>
-        <label style="font-size:0.9rem;"><input type="checkbox" id="mgr-share-email"> Also email a notice</label>
+        ${emailField}
         <button type="submit">Share a document with ${esc(staff.name)}</button>
       </form>
-    ` : '<p style="color:#64748b; font-size:0.9rem;">Sharing new documents is included with the monthly plan. Documents already shared stay in the employee portal.</p>'}
+    ` : (staff.archived ? '' : '<p style="color:#64748b; font-size:0.9rem;">Sharing new documents is included with the monthly plan. Documents already shared stay in the employee portal.</p>')}
   `;
   if (typeof bindDocumentOpenButtons === 'function') bindDocumentOpenButtons(host);
   const form = document.getElementById('manager-share-doc');
@@ -744,6 +807,7 @@ async function fillManagerStaffDocuments(staff) {
   form.onsubmit = async (e) => {
     e.preventDefault();
     const file = document.getElementById('mgr-share-file').files[0];
+    const emailBox = document.getElementById('mgr-share-email');
     const result = await submitSharedStaffDocument({
       staffId: staff.id,
       staffName: staff.name,
@@ -751,7 +815,7 @@ async function fillManagerStaffDocuments(staff) {
       type: document.getElementById('mgr-share-type').value,
       title: document.getElementById('mgr-share-title').value.trim(),
       file,
-      emailNotice: document.getElementById('mgr-share-email').checked,
+      emailNotice: !!(window.DOCUMENT_EMAIL_NOTICE_ENABLED && emailBox && emailBox.checked),
       sharedBy: currentUser && currentUser.id
     });
     if (!result || result.cancelled) return;

@@ -1768,20 +1768,66 @@ async function loadMemberDocuments(staff) {
     </div>
   `).join('');
   box.querySelectorAll('[data-member-doc]').forEach((btn) => {
-    btn.onclick = () => openMemberDocument(btn.getAttribute('data-member-path'), btn.getAttribute('data-member-doc'), btn.getAttribute('data-member-id'), staff);
+    btn.onclick = () => {
+      const popup = prepareDocumentWindow();
+      openMemberDocument(btn.getAttribute('data-member-path'), btn.getAttribute('data-member-doc'), btn.getAttribute('data-member-id'), staff, popup, btn, btn.textContent);
+    };
   });
 }
 
-async function openMemberDocument(path, kind, id, staff) {
-  const stored = documentStoragePath(path);
-  const signed = await db.storage.from('documents').createSignedUrl(stored, 60 * 60);
-  if (signed.error || !signed.data || !signed.data.signedUrl) {
-    return alert((signed.error && signed.error.message) || 'Could not open this file');
+function prepareDocumentWindow() {
+  const popup = window.open('', '_blank');
+  if (popup) {
+    try { popup.opener = null; } catch (err) { /* the window can still be used */ }
   }
+  return popup;
+}
+
+function showDocumentOpenFallback(anchor, url, title) {
+  const label = title ? `Tap to open ${title}` : 'Tap to open this document';
+  let link = anchor && anchor.parentElement ? anchor.parentElement.querySelector('[data-doc-fallback]') : null;
+  if (!link) {
+    link = document.createElement('a');
+    link.setAttribute('data-doc-fallback', '1');
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.style.cssText = 'display:block; margin:0.25rem 0; color:#2563eb;';
+    if (anchor && anchor.parentElement) anchor.insertAdjacentElement('afterend', link);
+  }
+  link.href = url;
+  link.textContent = label;
+}
+
+async function finishDocumentOpen(popup, path, title, anchor) {
+  try {
+    const stored = documentStoragePath(path);
+    const signed = stored
+      ? await db.storage.from('documents').createSignedUrl(stored, 60 * 60)
+      : { error: { message: 'Could not open this file' } };
+    if (signed.error || !signed.data || !signed.data.signedUrl) {
+      if (popup && !popup.closed) popup.close();
+      alert((signed.error && signed.error.message) || 'Could not open this file');
+      return '';
+    }
+    if (popup && !popup.closed) {
+      popup.location = signed.data.signedUrl;
+      return 'window';
+    }
+    showDocumentOpenFallback(anchor, signed.data.signedUrl, title);
+    return 'fallback';
+  } catch (err) {
+    if (popup && !popup.closed) popup.close();
+    alert(err.message || 'Could not open this file');
+    return '';
+  }
+}
+
+async function openMemberDocument(path, kind, id, staff, popup, anchor, title) {
+  const opened = await finishDocumentOpen(popup, path, title, anchor);
+  if (!opened) return;
   const marked = await db.rpc('mark_my_document_opened', { p_kind: kind, p_id: id });
-  window.open(signed.data.signedUrl, '_blank', 'noopener');
   if (marked.error) alert(marked.error.message);
-  if (staff) loadMemberDocuments(staff);
+  if (opened === 'window' && staff) loadMemberDocuments(staff);
 }
 
 function holidayRequestsNeedUpdate(error) {
@@ -3347,18 +3393,39 @@ function profileDocumentsHtml(docs, options) {
 function bindDocumentOpenButtons(root) {
   if (!root) return;
   root.querySelectorAll('[data-doc-open]').forEach((btn) => {
-    btn.onclick = async () => {
-      const stored = documentStoragePath(btn.getAttribute('data-doc-open'));
-      const signed = await db.storage.from('documents').createSignedUrl(stored, 60 * 60);
-      if (signed.error || !signed.data || !signed.data.signedUrl) {
-        return alert((signed.error && signed.error.message) || 'Could not open this file');
-      }
-      window.open(signed.data.signedUrl, '_blank', 'noopener');
+    btn.onclick = () => {
+      const popup = prepareDocumentWindow();
+      finishDocumentOpen(popup, btn.getAttribute('data-doc-open'), btn.textContent, btn);
     };
   });
 }
 
+const DOCUMENT_EMAIL_NOTICE_ENABLED = false;
+window.DOCUMENT_EMAIL_NOTICE_ENABLED = DOCUMENT_EMAIL_NOTICE_ENABLED;
+
+function documentEmailField(id, dataAttr) {
+  if (!DOCUMENT_EMAIL_NOTICE_ENABLED) return '';
+  const attr = dataAttr ? ` ${dataAttr}` : '';
+  const fieldId = id ? ` id="${id}"` : '';
+  return `<label style="display:block; margin-top:0.5rem; font-size:0.9rem;"><input type="checkbox"${fieldId}${attr}> Also email a notice</label>`;
+}
+
+function emailNoticeFailure(message) {
+  const msg = String(message || '');
+  if (!DOCUMENT_EMAIL_NOTICE_ENABLED || /unknown action/i.test(msg)) {
+    return " The document is shared. Email notices aren't switched on yet.";
+  }
+  return ' The document is shared, but the email was not sent.';
+}
+
+async function discardUploadedDocument(path) {
+  try {
+    await db.storage.from('documents').remove([path]);
+  } catch (err) { /* the save error is the one to show */ }
+}
+
 async function emailDocumentNotice(staffIds, title, kind, documentId) {
+  if (!DOCUMENT_EMAIL_NOTICE_ENABLED) return emailNoticeFailure('Unknown action');
   const ids = staffIds || [];
   const failures = [];
   for (const staffId of ids) {
@@ -3375,8 +3442,7 @@ async function emailDocumentNotice(staffIds, title, kind, documentId) {
     }
   }
   if (!failures.length) return ' Email sent.';
-  if (failures.length === ids.length) return ' The document is shared, but the email was not sent: ' + failures[0];
-  return ' The document is shared, but the email was not sent to everyone: ' + failures[0];
+  return emailNoticeFailure(failures[0]);
 }
 
 async function submitSharedStaffDocument(input) {
@@ -3399,9 +3465,12 @@ async function submitSharedStaffDocument(input) {
     shared_at: new Date().toISOString(),
     shared_by: input.sharedBy || null
   }).select('id').single();
-  if (saved.error) return { error: saved.error.message || 'Could not save the document' };
+  if (saved.error) {
+    await discardUploadedDocument(path);
+    return { error: saved.error.message || 'Could not save the document' };
+  }
   let extra = '';
-  if (input.emailNotice) extra = await emailDocumentNotice([input.staffId], input.title || input.file.name, 'personal', saved.data.id);
+  if (DOCUMENT_EMAIL_NOTICE_ENABLED && input.emailNotice) extra = await emailDocumentNotice([input.staffId], input.title || input.file.name, 'personal', saved.data.id);
   return { ok: true, message: `Shared with ${input.staffName}.` + extra };
 }
 
@@ -3425,7 +3494,10 @@ async function submitPrivateStaffDocument(input) {
     file_url: path,
     file_name: input.file.name
   });
-  if (saved.error) return { error: saved.error.message || 'Could not save the document' };
+  if (saved.error) {
+    await discardUploadedDocument(path);
+    return { error: saved.error.message || 'Could not save the document' };
+  }
   return { ok: true, message: 'Kept on file. It is not in the employee portal.' };
 }
 window.submitSharedStaffDocument = submitSharedStaffDocument;
@@ -3496,12 +3568,9 @@ async function renderTeamDocuments(host, options) {
     const doc = rows.find((row) => String(row.id) === String(id));
     if (!doc) return;
     const open = card.querySelector('[data-open-team]');
-    if (open) open.onclick = async () => {
-      const signed = await db.storage.from('documents').createSignedUrl(doc.file_path, 60 * 60);
-      if (signed.error || !signed.data || !signed.data.signedUrl) {
-        return alert((signed.error && signed.error.message) || 'Could not open this file');
-      }
-      window.open(signed.data.signedUrl, '_blank', 'noopener');
+    if (open) open.onclick = () => {
+      const popup = prepareDocumentWindow();
+      finishDocumentOpen(popup, doc.file_path, doc.title || 'this document', open);
     };
     const all = card.querySelector('[data-team-all]');
     if (all) all.onchange = () => {
@@ -3510,12 +3579,6 @@ async function renderTeamDocuments(host, options) {
     const selected = card.querySelector('[data-share-selected]');
     if (selected) selected.onclick = () => {
       const ids = [...card.querySelectorAll('[data-team-staff]:checked')].map((box) => box.value);
-      shareTeamDocument(doc, ids, card.querySelector('[data-email-notice]')?.checked, ownerId, options.reload);
-    };
-    const missing = card.querySelector('[data-share-missing]');
-    if (missing) missing.onclick = () => {
-      const ids = missingStaffIds(doc, byDoc[doc.id] || [], active);
-      if (!ids.length) return alert('Everyone already has this.');
       shareTeamDocument(doc, ids, card.querySelector('[data-email-notice]')?.checked, ownerId, options.reload);
     };
     const archive = card.querySelector('[data-archive-team]');
@@ -3544,20 +3607,26 @@ function teamDocumentCard(doc, got, active, names, canArchive, canUnshare) {
       return `<div>${esc(names[row.staff_id] || 'Employee')} · ${esc(opened)}${unshare}</div>`;
     }).join('')
     : '<div style="color:#94a3b8;">Not shared yet</div>';
-  const checklist = !archived && missing.length
-    ? `<label style="display:block; margin-top:0.6rem;"><input type="checkbox" data-team-all> Select all</label>
-      ${missing.map((id) => `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" data-team-staff value="${esc(id)}"> ${esc(names[id] || 'Employee')}</label>`).join('')}
-      <button type="button" data-share-selected style="margin-top:0.5rem;">Share with selected staff</button>`
-    : '';
+  let share = '';
+  if (!archived) {
+    if (!active.length) {
+      share = '<p style="color:#64748b; font-size:0.9rem; margin:0.75rem 0 0;">No employees to share with yet.</p>';
+    } else if (missing.length) {
+      share = `<div style="margin-top:0.75rem;">
+        <label style="display:block;"><input type="checkbox" data-team-all> Select all</label>
+        ${missing.map((id) => `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" data-team-staff value="${esc(id)}"> ${esc(names[id] || 'Employee')}</label>`).join('')}
+        <button type="button" data-share-selected style="margin-top:0.5rem;">Share with selected staff</button>
+        ${documentEmailField('', 'data-email-notice')}
+      </div>`;
+    }
+  }
   return `<article data-team-doc="${esc(doc.id)}" style="border:1px solid #e2e8f0; border-radius:8px; padding:1rem; margin:0 0 1rem; max-width:640px;">
     <strong>${esc(doc.title || 'Document')}</strong>
     <span style="color:#64748b; font-size:0.85rem;"> · ${esc(docTypeLabel(doc.doc_type))}${archived ? ' · Archived' : ''}</span>
     <div style="margin:0.35rem 0;"><button type="button" data-open-team style="background:transparent; color:#2563eb; border:none; padding:0;">Open</button></div>
-    <div style="font-size:0.9rem;">${who}</div>
+    <div style="font-size:0.9rem; margin-top:0.35rem;"><strong>Who has it</strong>${who}</div>
     ${archived ? '<p style="color:#64748b; font-size:0.85rem;">Staff no longer see this. The record of who had it stays.</p>' : ''}
-    ${checklist}
-    ${archived ? '' : `<div style="margin-top:0.5rem;"><button type="button" data-share-missing>Share with staff who don't have it yet</button></div>
-      <label style="display:block; margin-top:0.5rem; font-size:0.9rem;"><input type="checkbox" data-email-notice> Also email a notice</label>`}
+    ${share}
     ${canArchive && !archived ? '<button type="button" data-archive-team style="margin-top:0.6rem; background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>' : ''}
   </article>`;
 }
@@ -3579,7 +3648,10 @@ async function uploadTeamDocument(e, ownerId, reload) {
     file_path: path,
     uploaded_by: currentUser && currentUser.id
   });
-  if (saved.error) return alert(saved.error.message || 'Could not save the document');
+  if (saved.error) {
+    await discardUploadedDocument(path);
+    return alert(saved.error.message || 'Could not save the document');
+  }
   alert('Uploaded. It is not shared until you choose the staff.');
   if (reload) reload();
 }
@@ -3599,7 +3671,7 @@ async function shareTeamDocument(doc, staffIds, emailNotice, ownerId, reload) {
   });
   if (saved.error) return alert(saved.error.message || 'Could not share');
   let extra = '';
-  if (emailNotice) extra = await emailDocumentNotice(staffIds, title, 'team', doc.id);
+  if (DOCUMENT_EMAIL_NOTICE_ENABLED && emailNotice) extra = await emailDocumentNotice(staffIds, title, 'team', doc.id);
   alert(`Shared with ${staffIds.length} staff.` + extra);
   if (reload) reload();
 }
@@ -4075,19 +4147,23 @@ async function openEmployeeProfile(staffId) {
     ${staff.starter_form_completed ? renderStarterFormMirror(staff.starter_form_data, staff.starter_form_completed_at) : ''}
     <h4 style="margin-top:2rem;">Documents</h4>
     <div id="docs-list">${docsHtml}</div>
-    <h4 style="margin-top:1.25rem;">Share a document with ${esc(staff.name)}</h4>
-    <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Only ${esc(staff.name)} will see this in their portal.</p>
-    <form id="share-doc" style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
-      <select id="share-doc-type">
-        <option value="contract">Contract</option>
-        <option value="written_statement">Written statement</option>
-        <option value="other">Other</option>
-      </select>
-      <input id="share-doc-title" placeholder="Title (optional)">
-      <input id="share-doc-file" type="file" required>
-      <label style="font-size:0.9rem;"><input type="checkbox" id="share-doc-email"> Also email a notice</label>
-      <button type="submit">Share a document with ${esc(staff.name)}</button>
-    </form>
+    ${staff.archived ? `
+      <p style="color:#64748b; max-width:480px;">This employee is archived. Reinstate them to share documents.</p>
+    ` : `
+      <h4 style="margin-top:1.25rem;">Share a document with ${esc(staff.name)}</h4>
+      <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Only ${esc(staff.name)} will see this in their portal.</p>
+      <form id="share-doc" style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
+        <select id="share-doc-type">
+          <option value="contract">Contract</option>
+          <option value="written_statement">Written statement</option>
+          <option value="other">Other</option>
+        </select>
+        <input id="share-doc-title" placeholder="Title (optional)">
+        <input id="share-doc-file" type="file" required>
+        ${documentEmailField('share-doc-email')}
+        <button type="submit">Share a document with ${esc(staff.name)}</button>
+      </form>
+    `}
     <h4 style="margin-top:1.25rem;">Keep on file (not shared)</h4>
     <p style="color:#64748b; font-size:0.9rem; max-width:480px;">Stays with the business. Right to Work is never shown in the employee portal.</p>
     <form id="keep-doc" style="margin-top:0.5rem; display:flex; flex-direction:column; gap:0.5rem; max-width:480px;">
@@ -4106,9 +4182,11 @@ async function openEmployeeProfile(staffId) {
   tab.querySelectorAll('[data-unshare-doc]').forEach((btn) => {
     btn.onclick = () => unshareStaffDocument(btn.getAttribute('data-unshare-doc'), staffId);
   });
-  document.getElementById('share-doc').onsubmit = async (e) => {
+  const shareForm = document.getElementById('share-doc');
+  if (shareForm) shareForm.onsubmit = async (e) => {
     e.preventDefault();
     const file = document.getElementById('share-doc-file').files[0];
+    const emailBox = document.getElementById('share-doc-email');
     const result = await submitSharedStaffDocument({
       staffId,
       staffName: staff.name,
@@ -4116,7 +4194,7 @@ async function openEmployeeProfile(staffId) {
       type: document.getElementById('share-doc-type').value,
       title: document.getElementById('share-doc-title').value.trim(),
       file,
-      emailNotice: document.getElementById('share-doc-email').checked,
+      emailNotice: !!(DOCUMENT_EMAIL_NOTICE_ENABLED && emailBox && emailBox.checked),
       sharedBy: currentUser.id
     });
     if (!result || result.cancelled) return;
