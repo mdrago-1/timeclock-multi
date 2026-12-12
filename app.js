@@ -3626,6 +3626,7 @@ async function loadStatutory() {
     staff: staff || [],
     canArchive: true,
     canUnshare: true,
+    canDelete: true,
     reload: loadStatutory
   });
 }
@@ -3668,7 +3669,7 @@ async function renderTeamDocuments(host, options) {
       <button type="submit">Upload</button>
     </form>
     <div id="team-doc-list">
-      ${ordered.map((doc) => teamDocumentCard(doc, byDoc[doc.id] || [], active, names, options.canArchive, options.canUnshare)).join('') || '<p style="color:#94a3b8;">No team documents yet.</p>'}
+      ${ordered.map((doc) => teamDocumentCard(doc, byDoc[doc.id] || [], active, names, options.canArchive, options.canUnshare, options.canDelete)).join('') || '<p style="color:#94a3b8;">No team documents yet.</p>'}
     </div>
   `;
   const form = document.getElementById('team-doc-upload');
@@ -3693,6 +3694,8 @@ async function renderTeamDocuments(host, options) {
     };
     const archive = card.querySelector('[data-archive-team]');
     if (archive) archive.onclick = () => archiveTeamDocument(doc, ownerId, options.reload);
+    const remove = card.querySelector('[data-delete-team]');
+    if (remove) remove.onclick = () => deleteTeamDocument(doc, byDoc[doc.id] || [], ownerId, options.reload, remove);
     card.querySelectorAll('[data-unshare-staff]').forEach((btn) => {
       btn.onclick = () => unshareTeamReceipt(doc, btn.getAttribute('data-unshare-staff'), ownerId, options.reload);
     });
@@ -3705,7 +3708,7 @@ function missingStaffIds(doc, got, active) {
   return (active || []).filter((person) => !have.has(String(person.id))).map((person) => person.id);
 }
 
-function teamDocumentCard(doc, got, active, names, canArchive, canUnshare) {
+function teamDocumentCard(doc, got, active, names, canArchive, canUnshare, canDelete) {
   const archived = !!doc.archived_at;
   const missing = missingStaffIds(doc, got, active);
   const who = got.length
@@ -3737,7 +3740,10 @@ function teamDocumentCard(doc, got, active, names, canArchive, canUnshare) {
     <div style="font-size:0.9rem; margin-top:0.35rem;"><strong>Who has it</strong>${who}</div>
     ${archived ? '<p style="color:#64748b; font-size:0.85rem;">Staff no longer see this. The record of who had it stays.</p>' : ''}
     ${share}
-    ${canArchive && !archived ? '<button type="button" data-archive-team style="margin-top:0.6rem; background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>' : ''}
+    <div style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-top:0.6rem;">
+      ${canArchive && !archived ? '<button type="button" data-archive-team style="background:#fff; color:#0f172a; border:1px solid #e2e8f0;">Archive</button>' : ''}
+      ${canDelete ? '<button type="button" data-delete-team style="color:#b91c1c; border:1px solid #fecaca; background:#fff;">Delete</button>' : ''}
+    </div>
   </article>`;
 }
 
@@ -3799,6 +3805,47 @@ async function archiveTeamDocument(doc, ownerId, reload) {
   const saved = await db.from('team_documents').update({ archived_at: new Date().toISOString() }).eq('id', doc.id).eq('owner_id', ownerId);
   if (saved.error) return alert(saved.error.message || 'Could not archive');
   if (reload) reload();
+}
+
+async function deleteTeamDocument(doc, receipts, ownerId, reload, button) {
+  const shared = (receipts || []).length;
+  let message = 'Delete this document for good? Staff will lose access and the record of who had it will be removed. This cannot be undone.';
+  if (shared > 0) message += ` It is shared with ${shared} ${shared === 1 ? 'person' : 'people'}.`;
+  const statutory = doc.doc_type === 'handbook' || doc.doc_type === 'written_statement' || doc.doc_type === 'written_statement_template';
+  if (statutory) message += " People who only had this one will lose their 'documents received' tick.";
+  if (!(await appConfirm(message))) return;
+  if (button) button.disabled = true;
+  try {
+    const removed = await db.from('team_documents').delete().eq('id', doc.id).eq('owner_id', ownerId).select('id');
+    if (removed.error || !removed.data || !removed.data.length) {
+      alert((removed.error && removed.error.message) || 'Could not delete');
+      return;
+    }
+    let fileWarning = false;
+    const path = doc.file_path;
+    if (path) {
+      const team = await db.from('team_documents').select('id').eq('file_path', path);
+      const personal = await db.from('documents').select('id').eq('file_url', path);
+      const checkFailed = !!(team.error || personal.error);
+      const stillUsed = !!((team.data && team.data.length) || (personal.data && personal.data.length));
+      if (checkFailed || stillUsed) {
+        if (checkFailed) {
+          console.error(team.error || personal.error);
+          fileWarning = true;
+        }
+      } else {
+        const file = await db.storage.from('documents').remove([path]);
+        if (file.error) {
+          console.error(file.error);
+          fileWarning = true;
+        }
+      }
+    }
+    if (reload) await reload();
+    alert(fileWarning ? 'Document deleted, but the stored file could not be removed' : 'Document deleted');
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
 }
 
 async function loadSettings() {
@@ -6015,18 +6062,23 @@ function dashboardCardError(box, title, error) {
 function renderDashboard(host, ctx) {
   if (!host) return;
   stopDashboardCostTimer();
+  dashboardSelectedDay = null;
   dashboardContext = ctx;
   const showUpcoming = !(ctx.mode === 'manager' && !ctx.canEmployees && !ctx.canHoliday);
+  const showNews = ctx.mode === 'owner' || ctx.canEmployees;
+  const leftClass = showNews ? 'dashboard-col' : 'dashboard-col dashboard-span';
   host.innerHTML = `
     <div class="dashboard-grid">
       ${ctx.canSchedule ? '<section id="dashboard-costs" class="dashboard-card dashboard-span"><p>Loading…</p></section>' : ''}
-      ${showUpcoming ? '<section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>' : ''}
-      ${(ctx.mode === 'owner' || ctx.canEmployees) ? '<section id="dashboard-news" class="dashboard-card"><p>Loading…</p></section>' : ''}
-      <section id="dashboard-activity" class="dashboard-card"><p>Loading…</p></section>
+      <div class="${leftClass}">
+        ${showUpcoming ? '<section id="dashboard-upcoming" class="dashboard-card"><p>Loading…</p></section>' : ''}
+        <section id="dashboard-activity" class="dashboard-card"><p>Loading…</p></section>
+      </div>
+      ${showNews ? '<div class="dashboard-col"><section id="dashboard-news" class="dashboard-card"><p>Loading…</p></section></div>' : ''}
     </div>`;
   if (ctx.canSchedule) fillDashboardCosts(ctx);
   if (showUpcoming) fillDashboardUpcoming(ctx);
-  if (ctx.mode === 'owner' || ctx.canEmployees) fillDashboardNews(ctx);
+  if (showNews) fillDashboardNews(ctx);
   fillDashboardActivity(ctx);
 }
 window.renderDashboard = renderDashboard;
@@ -6049,6 +6101,7 @@ function loadDashboard() {
 function shiftDashboardWeek(delta) {
   if (!dashboardContext) return;
   dashboardContext.weekOffset += delta;
+  dashboardSelectedDay = null;
   if (dashboardContext.mode === 'manager' && typeof setManagerDashboardWeekOffset === 'function') {
     setManagerDashboardWeekOffset(dashboardContext.weekOffset);
   }
@@ -6060,6 +6113,7 @@ let dashboardCostToken = 0;
 let dashboardCostTimer = null;
 let dashboardCostSnapshot = null;
 let dashboardForecastAmount = null;
+let dashboardSelectedDay = null;
 
 function stopDashboardCostTimer() {
   if (dashboardCostTimer) {
@@ -6201,43 +6255,203 @@ function dashboardCostFootnote(dayDates, usingActuals, clocksNote, showMoney) {
   return parts.join(' ');
 }
 
+function dashboardLongDate(date) {
+  const parsed = parseLocalDate(date);
+  const parts = new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'short' }).formatToParts(parsed);
+  const pick = (type) => {
+    const part = parts.find((item) => item.type === type);
+    return part ? part.value : '';
+  };
+  return `${pick('weekday')} ${pick('day')} ${pick('month')}`.trim();
+}
+
+function dashboardBreakNote(events) {
+  let minutes = 0;
+  let started = null;
+  (events || []).forEach((entry) => {
+    if (entry.type === 'break_start') started = new Date(entry.timestamp);
+    else if ((entry.type === 'break_end' || entry.type === 'out') && started) {
+      minutes += (new Date(entry.timestamp) - started) / 60000;
+      started = null;
+    }
+  });
+  if (minutes < 1) return '';
+  return `break ${Math.round(minutes)} min`;
+}
+
+function dashboardActualLines(snapshot, grouped, date, now) {
+  const todayLocal = toDateString(now);
+  const lines = [];
+  (snapshot.staff || []).forEach((person) => {
+    const entries = grouped[person.id] || [];
+    if (person.archived) {
+      const workedThatDay = entries.some((clock) => toDateString(new Date(clock.timestamp)) === date);
+      if (!workedThatDay) return;
+    }
+    const started = shiftsFromClocks(entries).filter((shift) => toDateString(shift.start) === date);
+    if (!started.length) return;
+    const figures = dayFigures(entries, date, now);
+    const personHours = shownHours(figures.hours);
+    const hourly = isHourlyWorker(person.worker_type);
+    const rate = rateForDay(snapshot.history, person.id, date, parseFloat(person.hourly_rate) || 0);
+    const personPay = snapshot.showMoney && hourly && personHours > 0 && rate > 0 ? personHours * rate : 0;
+    const counted = [];
+    const missed = [];
+    started.forEach((shift) => {
+      const closed = shift.events.some((entry) => entry.type === 'out');
+      const breakNote = dashboardBreakNote(shift.events);
+      if (!closed && date < todayLocal) {
+        missed.push('Not clocked out');
+        return;
+      }
+      const raw = workedHours(shift.events, now).hours;
+      const last = shift.events[shift.events.length - 1];
+      let text;
+      if (!closed && last && last.type === 'break_start') text = `On break since ${formatHHMM(last.timestamp)}`;
+      else if (!closed) text = `In since ${formatHHMM(shift.start)}`;
+      else {
+        const out = [...shift.events].reverse().find((entry) => entry.type === 'out');
+        text = `${formatHHMM(shift.start)} - ${formatHHMM(out ? out.timestamp : shift.start)}`;
+      }
+      if (breakNote) text += ` · ${breakNote}`;
+      counted.push({ text, raw, running: !closed && !(last && last.type === 'break_start') });
+    });
+    const shownParts = counted.map((item) => shownHours(item.raw));
+    if (counted.length) {
+      let drift = Math.round((personHours - shownParts.reduce((sum, hours) => sum + hours, 0)) * 10) / 10;
+      for (let i = shownParts.length - 1; i >= 0 && Math.round(drift * 10) !== 0; i--) {
+        const next = Math.round((shownParts[i] + drift) * 10) / 10;
+        if (next < 0) {
+          drift = Math.round((drift + shownParts[i]) * 10) / 10;
+          shownParts[i] = 0;
+        } else {
+          shownParts[i] = next;
+          drift = 0;
+        }
+      }
+    }
+    let payLeft = personPay;
+    counted.forEach((item, index) => {
+      const hours = shownParts[index];
+      let pay = 0;
+      if (personPay > 0 && personHours > 0) {
+        pay = index === counted.length - 1 ? payLeft : Math.round(personPay * (hours / personHours) * 100) / 100;
+        payLeft = Math.round((payLeft - pay) * 100) / 100;
+      }
+      let text = item.text;
+      if (item.running) text += ` - running ${formatHours(hours)} hrs`;
+      const showPay = !!(snapshot.showMoney && hourly);
+      lines.push({ name: person.name, text, hours, pay, showPay });
+    });
+    missed.forEach((text) => lines.push({ name: person.name, text, hours: 0, pay: 0, quiet: true, showPay: false }));
+  });
+  lines.sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.text).localeCompare(String(b.text)));
+  return lines;
+}
+
+function dashboardScheduledLines(snapshot, date) {
+  const active = (snapshot.staff || []).filter((person) => !person.archived);
+  const lines = [];
+  active.forEach((person) => {
+    const one = scheduleWeekCosts([person], snapshot.schedules, [date], snapshot.history);
+    if (!(one.dayShifts[date] > 0)) return;
+    const shifts = (snapshot.schedules || []).filter((shift) => shift.name === person.name && shift.date === date && (shift.start_time || shift.end_time));
+    shifts.forEach((shift) => {
+      const hours = shownHours(hoursBetween(shift.start_time, shift.end_time));
+      const rate = rateForDay(snapshot.history, person.id, date, parseFloat(person.hourly_rate) || 0);
+      const pay = snapshot.showMoney && isHourlyWorker(person.worker_type) && hours > 0 && rate > 0 ? hours * rate : 0;
+      const start = shift.start_time || '—';
+      const end = shift.end_time || '—';
+      lines.push({ name: person.name, text: `${start} - ${end}`, hours, pay, showPay: !!snapshot.showMoney });
+    });
+  });
+  lines.sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.text).localeCompare(String(b.text)));
+  return lines;
+}
+
+function dashboardDayDetailHtml(snapshot, grouped, date, now, usingActuals) {
+  if (!date || dashboardSelectedDay !== date) return '';
+  const today = ukTodayString();
+  const figure = dashboardDayFigure(snapshot, grouped, date, now, usingActuals);
+  const useActual = !!(usingActuals && date <= today);
+  const lines = useActual ? dashboardActualLines(snapshot, grouped, date, now) : dashboardScheduledLines(snapshot, date);
+  const empty = useActual ? 'No clock-ins recorded' : 'Nothing scheduled';
+  const scheduledNote = useActual ? '' : '<p style="margin:0.35rem 0; font-weight:700;">Scheduled</p>';
+  const permission = !useActual && snapshot.ctx && snapshot.ctx.mode === 'manager' && !snapshot.canUseClocks
+    ? '<p style="margin:0.2rem 0 0.4rem; color:#64748b; font-size:0.8rem;">Clock-in figures need the Timesheets permission.</p>'
+    : '';
+  const body = lines.length
+    ? lines.map((line) => {
+      const hours = line.quiet ? '' : `<span>${formatHours(line.hours)} hrs</span>`;
+      const pay = line.showPay && !line.quiet ? `<span>£${formatPay(line.pay || 0)}</span>` : '';
+      return `<div style="display:flex; gap:0.75rem; justify-content:space-between; padding:0.35rem 0; border-top:1px solid #e2e8f0;">
+        <span><strong>${esc(line.name)}</strong> ${esc(line.text)}</span>
+        <span style="white-space:nowrap;">${hours} ${pay}</span>
+      </div>`;
+    }).join('')
+    : `<p style="color:#64748b; margin:0.4rem 0;">${esc(empty)}</p>`;
+  const payTotal = snapshot.showMoney ? ` · £${formatPay(figure.wage || 0)}` : '';
+  return `<div id="dashboard-day-detail" role="region" aria-label="${esc(dashboardLongDate(date))}" style="margin-top:0.75rem;">
+    <h4 style="margin:0 0 0.35rem;">${esc(dashboardLongDate(date))} · ${esc(figure.label)}</h4>
+    ${scheduledNote}
+    ${permission}
+    ${body}
+    <p style="margin:0.55rem 0 0; color:#334155;">${figure.shifts || 0} shifts · ${formatHours(figure.hours || 0)} hrs${payTotal}</p>
+  </div>`;
+}
+
 function paintDashboardCostBody(snapshot, clocks, usingActuals, clocksNote) {
   const body = document.getElementById('dashboard-cost-body');
   if (!body || !snapshot) return;
+  snapshot.lastClocks = clocks || [];
+  snapshot.lastUsingActuals = !!usingActuals;
+  snapshot.lastClocksNote = clocksNote || '';
   const now = new Date();
-  const grouped = clocksByStaffId(clocks);
+  const grouped = clocksByStaffId(snapshot.lastClocks);
   const days = snapshot.dayDates.map((date) => dashboardDayFigure(snapshot, grouped, date, now, usingActuals));
   const weekHours = days.reduce((sum, day) => sum + (day.hours || 0), 0);
   const weekWage = days.reduce((sum, day) => sum + (day.wage || 0), 0);
   snapshot.lastWeekWage = weekWage;
   const tiles = snapshot.dayDates.map((date, index) => {
     const day = days[index];
+    const selected = dashboardSelectedDay === date;
     const heading = parseLocalDate(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
-    const style = day.kind === 'done'
-      ? 'background:#dcfce7; color:#166534;'
-      : (day.kind === 'today' ? 'background:#fff; color:#1d4ed8; outline:2px solid #2563eb;' : 'background:#f8fafc; color:#334155;');
+    let style = 'background:#f8fafc; color:#334155;';
+    if (day.kind === 'done') style = 'background:#dcfce7; color:#166534;';
+    else if (day.kind === 'today') style = 'background:#fff; color:#1d4ed8;';
+    if (selected) style += ' outline:2px solid #0f172a;';
+    else if (day.kind === 'today') style += ' outline:2px solid #2563eb;';
     const money = snapshot.showMoney ? `<div style="font-weight:700;">£${formatPay(day.wage || 0)}</div>` : '';
     const notOut = day.notOut > 0 ? `<div style="font-size:0.75rem;">${day.notOut} not out</div>` : '';
-    return `<div style="border-radius:8px; padding:0.45rem; ${style}">
+    return `<button type="button" class="dashboard-day" data-day="${esc(date)}" aria-pressed="${selected ? 'true' : 'false'}" aria-expanded="${selected ? 'true' : 'false'}" style="${style}">
       <div style="font-size:0.75rem;">${esc(heading)}</div>
       <div style="font-size:0.75rem; font-weight:700;">${esc(day.label)}</div>
       <div style="font-size:0.85rem;">${day.shifts || 0} shifts</div>
       <div style="font-size:0.85rem;">${formatHours(day.hours || 0)} hrs</div>
       ${money}
       ${notOut}
-    </div>`;
+    </button>`;
   }).join('');
+  const detail = dashboardDayDetailHtml(snapshot, grouped, dashboardSelectedDay, now, usingActuals);
   const costLabel = dashboardWeekCostLabel(snapshot.dayDates, usingActuals);
   const moneyTotal = snapshot.showMoney ? `<div>${esc(costLabel)} <strong>£${formatPay(weekWage)}</strong></div>` : '';
   const footnote = dashboardCostFootnote(snapshot.dayDates, usingActuals, clocksNote, snapshot.showMoney);
   body.innerHTML = `
     <div class="dashboard-days">${tiles}</div>
+    ${detail}
     <div style="margin-top:0.75rem;">
       ${moneyTotal}
       <div>Week hours <strong>${formatHours(weekHours)}</strong></div>
     </div>
     <p style="color:#94a3b8; font-size:0.8rem;">${esc(footnote)}</p>
     ${snapshot.payError ? `<p style="color:#b45309;">${esc(snapshot.payError.message || 'Pay rates could not be loaded.')}</p>` : ''}`;
+  body.querySelectorAll('.dashboard-day').forEach((btn) => {
+    btn.onclick = () => {
+      const day = btn.getAttribute('data-day');
+      dashboardSelectedDay = dashboardSelectedDay === day ? null : day;
+      paintDashboardCostBody(snapshot, snapshot.lastClocks, snapshot.lastUsingActuals, snapshot.lastClocksNote);
+    };
+  });
 }
 
 async function fillDashboardCosts(ctx) {
@@ -6482,16 +6696,46 @@ function mondayDateString(date) {
   return toDateString(monday);
 }
 
+function upcomingAllowed(rows, ctx) {
+  const allowHoliday = ctx.mode === 'manager' ? (ctx.canHoliday && ctx.subscription !== false) : hasSubscription();
+  return (rows || [])
+    .filter((row) => row.kind === 'birthday' || (row.kind === 'holiday' && allowHoliday))
+    .sort((a, b) => String(a.event_date).localeCompare(String(b.event_date)) || String(a.staff_name).localeCompare(String(b.staff_name)));
+}
+
+function upcomingEventWhen(dateStr) {
+  const [year, month, day] = String(dateStr || '').split('-').map(Number);
+  const date = new Date(Date.UTC(year, (month || 1) - 1, day || 1));
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC'
+  }).formatToParts(date);
+  const pick = (type) => {
+    const part = parts.find((item) => item.type === type);
+    return part ? part.value : '';
+  };
+  return `${pick('weekday')} ${pick('day')} ${pick('month')}`.trim();
+}
+
+function upcomingNextLine(row) {
+  const when = upcomingEventWhen(String(row.event_date || '').slice(0, 10));
+  if (row.kind === 'holiday') {
+    const until = shortUkDate(String(row.end_date || row.event_date || '').slice(0, 10));
+    return `${when} - ${row.staff_name || 'Employee'} on holiday until ${until}`;
+  }
+  return `${when} - ${row.staff_name || 'Employee'}'s birthday`;
+}
+
 async function fillDashboardUpcoming(ctx) {
   const box = document.getElementById('dashboard-upcoming');
   if (!box) return;
   try {
     const res = await db.rpc('dashboard_upcoming', { p_owner: ctx.ownerId, p_days: 14 });
     if (res.error) return dashboardCardError(box, 'Coming up', res.error);
-    const allowHoliday = ctx.mode === 'manager' ? (ctx.canHoliday && ctx.subscription !== false) : hasSubscription();
     const today = ukTodayString();
-    const rows = (res.data || []).filter((row) => row.kind === 'birthday' || (row.kind === 'holiday' && allowHoliday));
-    rows.sort((a, b) => String(a.event_date).localeCompare(String(b.event_date)) || String(a.staff_name).localeCompare(String(b.staff_name)));
+    const rows = upcomingAllowed(res.data, ctx);
     const groups = [];
     rows.forEach((row) => {
       let key = String(row.event_date || '').slice(0, 10);
@@ -6503,7 +6747,7 @@ async function fillDashboardUpcoming(ctx) {
       }
       group.items.push(row);
     });
-    const body = groups.length
+    let body = groups.length
       ? groups.map((group) => `
         <h4 style="margin:0.8rem 0 0.25rem;">${esc(upcomingHeading(group.key))}</h4>
         ${group.items.map((row) => {
@@ -6515,6 +6759,18 @@ async function fillDashboardUpcoming(ctx) {
         }).join('')}
       `).join('')
       : '<p style="color:#64748b;">Nothing in the next 14 days.</p>';
+    if (!rows.length) {
+      let next = [];
+      try {
+        const more = await db.rpc('dashboard_upcoming', { p_owner: ctx.ownerId, p_days: 366 });
+        if (!more.error) next = upcomingAllowed(more.data, ctx).slice(0, 3);
+      } catch (err) {
+        next = [];
+      }
+      if (next.length) {
+        body += `<h4 style="margin:0.8rem 0 0.25rem;">Next up</h4>${next.map((row) => `<div>${esc(upcomingNextLine(row))}</div>`).join('')}`;
+      }
+    }
     box.innerHTML = `<h3 style="margin-top:0;">Coming up</h3>${body}`;
   } catch (err) {
     dashboardCardError(box, 'Coming up', err);
@@ -6527,6 +6783,7 @@ function newsFull(ctx) {
 }
 
 let newsFlash = '';
+let newsBusy = false;
 
 function formatUkStamp(iso) {
   const date = new Date(iso);
@@ -6643,7 +6900,9 @@ async function fillDashboardNews(ctx) {
   const box = document.getElementById('dashboard-news');
   if (!box) return;
   if (ctx.mode === 'manager' && !ctx.canEmployees) {
+    const col = box.closest('.dashboard-col');
     box.remove();
+    if (col && !col.querySelector('.dashboard-card')) col.remove();
     return;
   }
   if (!newsFull(ctx)) {
@@ -6664,6 +6923,63 @@ async function fillDashboardNews(ctx) {
   }
 }
 
+function setNewsBusy(on) {
+  newsBusy = on;
+  const box = document.getElementById('dashboard-news');
+  if (!box) return;
+  box.querySelectorAll('button').forEach((btn) => { btn.disabled = on; });
+  const note = document.getElementById('news-note');
+  if (on && note) {
+    note.textContent = 'Saving…';
+    note.style.color = '#64748b';
+    note.style.fontWeight = '600';
+  }
+}
+
+function newsWriteError(saved) {
+  if (!saved || saved.error) return (saved && saved.error && saved.error.message) || 'Could not save';
+  if (!saved.data || !saved.data.length) return 'Could not save - nothing was changed';
+  return '';
+}
+
+function showNewsMessage(text, ok) {
+  const note = document.getElementById('news-note');
+  if (!note) return;
+  note.textContent = text || '';
+  note.style.color = ok ? '#166534' : '#b91c1c';
+  note.style.fontWeight = ok ? '700' : '600';
+}
+
+function refreshNewsFormHint() {
+  const id = document.getElementById('news-id');
+  const title = document.getElementById('news-title');
+  const body = document.getElementById('news-body');
+  const hint = document.getElementById('news-inline');
+  if (!hint || !title || !body) return;
+  const editing = !!(id && id.value);
+  const empty = !title.value.trim() || !body.value.trim();
+  hint.hidden = editing || !empty;
+  if (!hint.hidden) hint.textContent = 'Add a title and a message first';
+}
+
+async function commitNewsChange(ctx, work, flash) {
+  if (newsBusy) return;
+  setNewsBusy(true);
+  try {
+    const saved = await work();
+    const fail = newsWriteError(saved);
+    if (fail) {
+      console.error(saved && saved.error ? saved.error : fail);
+      showNewsMessage(fail, false);
+      return;
+    }
+    newsFlash = flash || 'Saved';
+    await fillDashboardNews(ctx);
+  } finally {
+    setNewsBusy(false);
+  }
+}
+
 function showNewsEditor(row) {
   const editing = document.getElementById('news-editing');
   const cancel = document.getElementById('news-cancel');
@@ -6675,6 +6991,7 @@ function showNewsEditor(row) {
   const title = document.getElementById('news-title');
   const body = document.getElementById('news-body');
   const until = document.getElementById('news-until');
+  const form = document.getElementById('dashboard-news-form');
   if (!id || !title || !body || !until) return;
   if (!row) {
     id.value = '';
@@ -6690,6 +7007,7 @@ function showNewsEditor(row) {
     if (unpublish) unpublish.hidden = true;
     if (draft) draft.hidden = false;
     if (publish) publish.hidden = false;
+    refreshNewsFormHint();
     return;
   }
   id.value = row.id;
@@ -6705,24 +7023,38 @@ function showNewsEditor(row) {
   if (draft) draft.hidden = true;
   if (publish) publish.hidden = !!row.published_at;
   if (unpublish) unpublish.hidden = !row.published_at;
+  refreshNewsFormHint();
+  if (form && form.scrollIntoView) form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  title.focus();
 }
 
 function paintDashboardNews(ctx, rows) {
   const box = document.getElementById('dashboard-news');
   if (!box) return;
   const outline = 'background:#fff; color:#0f172a; border:1px solid #e2e8f0;';
+  const primary = 'background:#0f172a; color:#fff; border:1px solid #0f172a;';
   const list = rows.length
-    ? rows.map((row) => `
-      <article style="border-top:1px solid #e2e8f0; padding:0.7rem 0;">
+    ? rows.map((row) => {
+      const id = esc(row.id);
+      let buttons = '';
+      if (row.archived_at) {
+        buttons = `<button type="button" data-news-restore="${id}" style="${outline}">Restore</button>`;
+      } else if (!row.published_at) {
+        buttons = `<button type="button" data-news-publish="${id}" style="${primary}">Publish</button>
+          <button type="button" data-news-edit="${id}" style="${outline}">Edit</button>
+          <button type="button" data-news-archive="${id}" style="${outline}">Archive</button>`;
+      } else {
+        buttons = `<button type="button" data-news-edit="${id}" style="${outline}">Edit</button>
+          <button type="button" data-news-unpublish="${id}" style="${outline}">Move back to draft</button>
+          <button type="button" data-news-archive="${id}" style="${outline}">Archive</button>`;
+      }
+      return `<article style="border-top:1px solid #e2e8f0; padding:0.7rem 0;">
         <strong>${newsPlain(row.title)}</strong>
         <div style="color:#64748b; font-size:0.8rem;">${esc(newsStatusLabel(row))}</div>
         <div style="margin:0.35rem 0;">${newsPlain(row.body)}</div>
-        <button type="button" data-news-edit="${esc(row.id)}" style="${outline}">Edit</button>
-        ${row.archived_at
-          ? `<button type="button" data-news-restore="${esc(row.id)}" style="${outline}">Restore</button>`
-          : `<button type="button" data-news-archive="${esc(row.id)}" style="${outline}">Archive</button>`}
-      </article>
-    `).join('')
+        <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">${buttons}</div>
+      </article>`;
+    }).join('')
     : '<p style="color:#64748b;">No news posts yet.</p>';
   box.innerHTML = `
     <h3 style="margin-top:0;">Staff news</h3>
@@ -6732,30 +7064,29 @@ function paintDashboardNews(ctx, rows) {
       <input id="news-title" maxlength="120" required placeholder="Title" style="padding:0.45rem;">
       <textarea id="news-body" maxlength="2000" required placeholder="Message" style="min-height:90px; padding:0.45rem;"></textarea>
       <label>Show until (optional)<br><input id="news-until" type="date"></label>
-      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
         <button type="button" id="news-publish">Publish now</button>
         <button type="button" id="news-draft" style="${outline}">Save as draft</button>
         <button type="button" id="news-save" hidden>Save changes</button>
         <button type="button" id="news-unpublish" hidden style="${outline}">Move back to draft</button>
         <button type="button" id="news-cancel" hidden style="background:transparent; color:#64748b;">Cancel</button>
+        <p id="news-inline" role="alert" style="color:#b91c1c; margin:0; font-weight:700;">Add a title and a message first</p>
       </div>
-      <p id="news-note" role="status" style="min-height:1.2em; margin:0;"></p>
+      <p id="news-note" role="alert" style="min-height:1.2em; margin:0;"></p>
     </form>
     <div id="dashboard-news-list">${list}</div>`;
   const form = box.querySelector('#dashboard-news-form');
   if (form) form.onsubmit = (event) => event.preventDefault();
+  box.querySelector('#news-title').addEventListener('input', refreshNewsFormHint);
+  box.querySelector('#news-body').addEventListener('input', refreshNewsFormHint);
   box.querySelector('#news-publish').onclick = () => saveDashboardNews(ctx, 'publish');
   box.querySelector('#news-draft').onclick = () => saveDashboardNews(ctx, 'draft');
   box.querySelector('#news-save').onclick = () => saveDashboardNews(ctx, 'save');
   box.querySelector('#news-unpublish').onclick = () => saveDashboardNews(ctx, 'unpublish');
   box.querySelector('#news-cancel').onclick = () => showNewsEditor(null);
+  refreshNewsFormHint();
   if (newsFlash) {
-    const note = box.querySelector('#news-note');
-    if (note) {
-      note.textContent = newsFlash;
-      note.style.color = '#166534';
-      note.style.fontWeight = '700';
-    }
+    showNewsMessage(newsFlash, true);
     newsFlash = '';
   }
   box.querySelectorAll('[data-news-edit]').forEach((btn) => {
@@ -6763,6 +7094,12 @@ function paintDashboardNews(ctx, rows) {
       const row = rows.find((item) => String(item.id) === btn.getAttribute('data-news-edit'));
       if (row) showNewsEditor(row);
     };
+  });
+  box.querySelectorAll('[data-news-publish]').forEach((btn) => {
+    btn.onclick = () => publishNewsFromRow(ctx, btn.getAttribute('data-news-publish'));
+  });
+  box.querySelectorAll('[data-news-unpublish]').forEach((btn) => {
+    btn.onclick = () => unpublishNewsFromRow(ctx, btn.getAttribute('data-news-unpublish'));
   });
   box.querySelectorAll('[data-news-archive]').forEach((btn) => {
     btn.onclick = () => archiveDashboardNews(ctx, btn.getAttribute('data-news-archive'));
@@ -6773,13 +7110,17 @@ function paintDashboardNews(ctx, rows) {
 }
 
 async function saveDashboardNews(ctx, action) {
-  const note = document.getElementById('news-note');
   const title = (document.getElementById('news-title').value || '').trim();
   const body = (document.getElementById('news-body').value || '').trim();
   const until = document.getElementById('news-until').value;
   const id = document.getElementById('news-id').value;
   if (!title || title.length > 120 || !body || body.length > 2000) {
-    if (note) note.textContent = 'Enter a title and a message.';
+    const hint = document.getElementById('news-inline');
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = 'Add a title and a message first';
+      hint.style.color = '#b91c1c';
+    }
     return;
   }
   if (action === 'unpublish') {
@@ -6790,43 +7131,39 @@ async function saveDashboardNews(ctx, action) {
     body,
     expires_at: newsUntilStamp(until)
   };
-  if (!id) {
-    payload.published_at = action === 'publish' ? new Date().toISOString() : null;
-  } else if (action === 'publish') {
-    payload.published_at = new Date().toISOString();
-  } else if (action === 'unpublish') {
-    payload.published_at = null;
-  }
-  let saved;
-  if (id) {
-    saved = await db.from('staff_news').update(payload).eq('id', id).eq('owner_id', ctx.ownerId);
-  } else {
-    saved = await db.from('staff_news').insert({ ...payload, owner_id: ctx.ownerId, created_by: currentUser.id });
-  }
-  if (saved.error) {
-    if (note) note.textContent = saved.error.message || 'Could not save';
-    return;
-  }
-  newsFlash = 'Saved';
-  fillDashboardNews(ctx);
+  if (!id) payload.published_at = action === 'publish' ? new Date().toISOString() : null;
+  else if (action === 'publish') payload.published_at = new Date().toISOString();
+  else if (action === 'unpublish') payload.published_at = null;
+  const flash = action === 'publish' ? 'Published' : 'Saved';
+  await commitNewsChange(ctx, () => {
+    if (id) return db.from('staff_news').update(payload).eq('id', id).eq('owner_id', ctx.ownerId).select('id');
+    return db.from('staff_news').insert({ ...payload, owner_id: ctx.ownerId, created_by: currentUser.id }).select('id');
+  }, flash);
+}
+
+async function publishNewsFromRow(ctx, id) {
+  if (newsBusy) return;
+  if (!(await appConfirm('Publish this post? Staff will see it straight away.'))) return;
+  await commitNewsChange(ctx, () => db.from('staff_news').update({ published_at: new Date().toISOString() }).eq('id', id).eq('owner_id', ctx.ownerId).select('id'), 'Published');
+}
+
+async function unpublishNewsFromRow(ctx, id) {
+  if (newsBusy) return;
+  if (!(await appConfirm('Move this post back to draft? Staff will no longer see it.'))) return;
+  await commitNewsChange(ctx, () => db.from('staff_news').update({ published_at: null }).eq('id', id).eq('owner_id', ctx.ownerId).select('id'), 'Saved');
 }
 
 async function archiveDashboardNews(ctx, id) {
+  if (newsBusy) return;
   if (!(await appConfirm('Archive this news post? Staff will no longer see it.'))) return;
-  const saved = await db.from('staff_news').update({ archived_at: new Date().toISOString() }).eq('id', id).eq('owner_id', ctx.ownerId);
-  if (saved.error) return alert(saved.error.message || 'Could not archive');
-  newsFlash = 'Saved';
-  fillDashboardNews(ctx);
+  await commitNewsChange(ctx, () => db.from('staff_news').update({ archived_at: new Date().toISOString() }).eq('id', id).eq('owner_id', ctx.ownerId).select('id'), 'Saved');
 }
 
 async function restoreDashboardNews(ctx, id) {
+  if (newsBusy) return;
   if (!(await appConfirm('Restore this post? If it is published and not expired, staff will see it again.'))) return;
-  const saved = await db.from('staff_news').update({ archived_at: null }).eq('id', id).eq('owner_id', ctx.ownerId);
-  if (saved.error) return alert(saved.error.message || 'Could not restore');
-  newsFlash = 'Saved';
-  fillDashboardNews(ctx);
+  await commitNewsChange(ctx, () => db.from('staff_news').update({ archived_at: null }).eq('id', id).eq('owner_id', ctx.ownerId).select('id'), 'Saved');
 }
-
 function showOwnerEmployeesTab() {
   document.querySelectorAll('#admin-screen .tab, #admin-screen .tab-content').forEach((el) => el.classList.remove('active'));
   const tab = document.querySelector('#admin-screen .tab[data-tab="staff"]');

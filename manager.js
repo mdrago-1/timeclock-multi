@@ -760,6 +760,7 @@ async function renderManagerDocuments() {
     staff: managerStaff.map((person) => ({ id: person.id, name: person.name, archived: false })),
     canArchive: false,
     canUnshare: false,
+    canDelete: false,
     reload: renderManagerDocuments
   });
   if (!managerPerm('documents') || !body) return;
