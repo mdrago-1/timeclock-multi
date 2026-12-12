@@ -274,7 +274,30 @@ async function editManagerStaff(id) {
     <div id="manager-staff-docs"></div>
   `;
   document.getElementById('manager-edit-form').onsubmit = (e) => saveManagerStaff(e, s.id);
+  if (managerPerm('employees')) fillManagerRemoteClock(s);
   if (managerPerm('documents')) fillManagerStaffDocuments(s);
+}
+
+async function fillManagerRemoteClock(staff) {
+  if (!managerPerm('employees') || managerSelf(staff.id)) return;
+  const business = await db.rpc('remote_clock_business_on', { p_staff_id: staff.id });
+  if (business.error || !business.data) return;
+  const allowed = await db.rpc('staff_remote_clock_allowed', { p_staff_id: staff.id });
+  if (allowed.error) return;
+  const form = document.getElementById('manager-edit-form');
+  if (!form) return;
+  const box = document.createElement('label');
+  box.style.cssText = 'display:flex; align-items:center; gap:0.5rem; margin:0.75rem 0;';
+  box.innerHTML = `<input type="checkbox" id="mgr-remote-clock" ${allowed.data ? 'checked' : ''}> Can clock in remotely from their phone`;
+  form.insertAdjacentElement('afterend', box);
+  const input = document.getElementById('mgr-remote-clock');
+  input.onchange = async () => {
+    const saved = await db.rpc('set_staff_remote_clock', { p_staff_id: staff.id, p_allowed: input.checked });
+    if (saved.error) {
+      input.checked = !input.checked;
+      alert(saved.error.message || 'Could not save');
+    }
+  };
 }
 
 async function saveManagerStaff(e, id) {

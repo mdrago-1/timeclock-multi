@@ -1667,6 +1667,7 @@ function showMemberPortal(staff) {
   }
   content.innerHTML = `
     <h2>${staff.name}</h2>
+    <div id="member-remote-clock"></div>
     <div style="margin:1rem 0; padding:0.9rem 1rem; border:1px solid #e2e8f0; border-radius:8px; max-width:420px; text-align:left;">
       <strong>Clock-in code</strong>
       <p style="font-size:1.4rem; letter-spacing:0.2em; margin:0.4rem 0;">${staff.pin || '—'}</p>
@@ -1699,9 +1700,112 @@ function showMemberPortal(staff) {
     document.getElementById('starter-form').onsubmit = (e) => submitStarterForm(e, staff.id);
   }
   document.getElementById('member-pin-form').onsubmit = (e) => updateMyPin(e, staff.id);
+  loadMemberRemoteClock();
   loadMemberHolidayRequests(staff);
   loadMemberDocuments(staff);
   loadMemberShifts(staff.name);
+  loadMemberHours();
+}
+
+// A phone can report a false location. The database keeps the result, not the coordinates. This is a record, not proof.
+function readPhoneLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('This phone cannot share its location. Allow location for this site, or ask your manager to turn the location check off.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition((pos) => {
+      if (!pos || !pos.coords) {
+        reject(new Error('Could not read your location. Move to an open area and try again.'));
+        return;
+      }
+      resolve(pos.coords);
+    }, (err) => {
+      if (err && err.code === 1) {
+        reject(new Error('Location is blocked. In your phone settings, allow location for this site, then try again.'));
+        return;
+      }
+      reject(new Error('Could not read your location. Move to an open area and try again.'));
+    }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  });
+}
+
+async function loadMemberRemoteClock() {
+  const box = document.getElementById('member-remote-clock');
+  if (!box) return;
+  const res = await db.rpc('my_remote_clock_state');
+  if (res.error || !res.data || !res.data.show) {
+    box.innerHTML = '';
+    return;
+  }
+  const state = res.data;
+  const last = state.last_type || null;
+  const actions = [
+    { type: 'in', label: 'Clock in', show: !last || last === 'out' },
+    { type: 'break_start', label: 'Start break', show: last === 'in' },
+    { type: 'break_end', label: 'End break', show: last === 'break_start' },
+    { type: 'out', label: 'Clock out', show: last === 'in' || last === 'break_end' }
+  ];
+  const notice = state.geofence
+    ? 'When you clock in from your phone, Time Rogue checks your location once at that moment to confirm you\'re at work. We store only whether you were inside the work area, roughly how far away you were, and how accurate your phone\'s reading was. We do not store your exact location or track you at any other time.'
+    : 'Location is not checked.';
+  box.innerHTML = `
+    <div style="margin:1rem 0; padding:0.9rem 1rem; border:1px solid #e2e8f0; border-radius:8px; max-width:520px; text-align:left;">
+      <strong>Clock from this phone</strong>
+      <p style="color:#64748b; font-size:0.9rem;">${esc(notice)}</p>
+      <div id="member-remote-actions" style="display:flex; flex-wrap:wrap; gap:0.5rem;"></div>
+      <p id="member-remote-status" style="min-height:1.2em; font-size:0.9rem;"></p>
+    </div>`;
+  const actionsBox = document.getElementById('member-remote-actions');
+  actions.filter((action) => action.show).forEach((action) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = action.label;
+    btn.onclick = () => memberRemoteClock(action.type, !!state.geofence);
+    actionsBox.appendChild(btn);
+  });
+}
+
+async function memberRemoteClock(type, geofence) {
+  const status = document.getElementById('member-remote-status');
+  const buttons = document.getElementById('member-remote-actions');
+  if (buttons) buttons.querySelectorAll('button').forEach((btn) => { btn.disabled = true; });
+  let lat = null;
+  let lng = null;
+  let accuracy = null;
+  if (geofence) {
+    if (status) status.textContent = 'Checking location…';
+    try {
+      const coords = await readPhoneLocation();
+      lat = coords.latitude;
+      lng = coords.longitude;
+      accuracy = coords.accuracy;
+    } catch (err) {
+      if (status) status.textContent = '';
+      if (buttons) buttons.querySelectorAll('button').forEach((btn) => { btn.disabled = false; });
+      alert(err.message || 'Could not read your location');
+      return;
+    }
+  }
+  const res = await db.rpc('staff_remote_clock', {
+    p_type: type,
+    p_lat: lat,
+    p_lng: lng,
+    p_accuracy_m: accuracy
+  });
+  if (res.error) {
+    if (buttons) buttons.querySelectorAll('button').forEach((btn) => { btn.disabled = false; });
+    alert(res.error.message || 'Could not clock');
+    return;
+  }
+  const data = res.data || {};
+  if (data.ok === false) {
+    if (buttons) buttons.querySelectorAll('button').forEach((btn) => { btn.disabled = false; });
+    alert(data.message || 'Could not clock');
+    return;
+  }
+  if (status) status.textContent = 'Recorded.';
+  loadMemberRemoteClock();
   loadMemberHours();
 }
 
@@ -3709,7 +3813,8 @@ async function loadSettings() {
       <input type="checkbox" id="notify-holiday" ${profile?.notify_holiday_request ? 'checked' : ''} onchange="saveAdminNotifications()">
       New holiday requests
     </label>
-    <h3 style="margin-top:1.5rem;">Geofencing</h3>
+    <h3 style="margin-top:1.5rem;">Shop keypad geofence</h3>
+    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">This setting is only for the shop keypad.</p>
     <label style="display:flex; align-items:center; gap:0.5rem; margin:0.5rem 0 0.75rem;">
       <input type="checkbox" id="geofence-enabled" ${profile?.geofence_enabled ? 'checked' : ''} onchange="saveGeofence()">
       Geofencing (When off this allows remote clocking in and out)
@@ -3718,6 +3823,30 @@ async function loadSettings() {
       <input type="text" id="geofence-address" placeholder="Workplace address" style="width:100%; max-width:320px; padding:0.5rem; margin-bottom:0.4rem;">
       <button type="button" onclick="setGeofenceAddress()">Set location</button>
       <p id="geofence-status" style="font-size:0.85rem; color:#64748b; margin-top:0.3rem;"></p>
+    </div>
+    <h3 style="margin-top:1.5rem;">Remote clock-in (phones)</h3>
+    <p style="color:#64748b; font-size:0.9rem; max-width:640px;">Allow staff to clock in from their phone. This doesn't change the shop keypad. Each employee stays off until you tick them.</p>
+    <label style="display:flex; align-items:center; gap:0.5rem; margin:0.5rem 0 0.75rem;">
+      <input type="checkbox" id="remote-clock-enabled" ${profile?.remote_clock_enabled ? 'checked' : ''} onchange="saveRemoteClock()">
+      Allow staff to clock in from their phone
+    </label>
+    <div id="remote-clock-options" style="${profile?.remote_clock_enabled ? '' : 'display:none;'}">
+      <label style="display:flex; align-items:center; gap:0.5rem; margin:0.5rem 0;">
+        <input type="checkbox" id="remote-geofence-enabled" ${profile?.remote_geofence_enabled ? 'checked' : ''} onchange="saveRemoteClock()">
+        Only allow it near a location
+      </label>
+      <div style="margin:0.5rem 0 1rem;">
+        <input type="text" id="remote-address" placeholder="Workplace address" style="width:100%; max-width:320px; padding:0.5rem; margin-bottom:0.4rem;">
+        <button type="button" onclick="setRemoteClockLocation()">Set location</button>
+        <p id="remote-location-status" style="font-size:0.85rem; color:#64748b; margin-top:0.3rem;"></p>
+        <label style="display:block; margin-top:0.6rem;">Radius (metres)<br>
+          <input type="number" id="remote-radius" min="50" max="2000" value="${profile?.remote_geofence_radius_m || 150}" style="width:120px;" onchange="saveRemoteClock()">
+        </label>
+        <label style="display:block; margin-top:0.6rem;">Minimum location accuracy (metres)<br>
+          <input type="number" id="remote-accuracy" min="20" max="500" value="${profile?.remote_max_accuracy_m || 100}" style="width:120px;" onchange="saveRemoteClock()">
+        </label>
+        <p style="font-size:0.8rem; color:#64748b; margin:0.35rem 0 0;">A reading worse than this is refused. Default 100 m.</p>
+      </div>
     </div>
     <h3 style="margin-top:1.5rem;">Passkey</h3>
     <p style="color:#64748b; font-size:0.9rem;">Add a passkey so you can sign in with fingerprint, face, or device PIN.</p>
@@ -3811,6 +3940,46 @@ window.setGeofenceAddress = async function() {
       geofence_enabled: true
     }).eq('id', currentUser.id);
     status.textContent = 'Location set (50m radius)';
+  } catch (err) {
+    status.textContent = 'Could not look up address';
+  }
+};
+
+window.saveRemoteClock = async function() {
+  const enabled = document.getElementById('remote-clock-enabled').checked;
+  const options = document.getElementById('remote-clock-options');
+  if (options) options.style.display = enabled ? 'block' : 'none';
+  const geo = document.getElementById('remote-geofence-enabled');
+  const radius = Number(document.getElementById('remote-radius').value);
+  const accuracy = Number(document.getElementById('remote-accuracy').value);
+  const payload = {
+    remote_clock_enabled: enabled,
+    remote_geofence_enabled: !!(geo && geo.checked)
+  };
+  if (radius >= 50 && radius <= 2000) payload.remote_geofence_radius_m = Math.round(radius);
+  if (accuracy >= 20 && accuracy <= 500) payload.remote_max_accuracy_m = Math.round(accuracy);
+  const { error } = await db.from('profiles').update(payload).eq('id', currentUser.id);
+  if (error) alert(error.message || 'Could not save remote clock-in');
+};
+
+window.setRemoteClockLocation = async function() {
+  const address = document.getElementById('remote-address').value.trim();
+  const status = document.getElementById('remote-location-status');
+  if (!address) return status.textContent = 'Enter an address';
+  status.textContent = 'Looking up…';
+  try {
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1`);
+    const data = await res.json();
+    if (!data.length) return status.textContent = 'Address not found';
+    const { error } = await db.from('profiles').update({
+      remote_geofence_lat: parseFloat(data[0].lat),
+      remote_geofence_lng: parseFloat(data[0].lon),
+      remote_geofence_enabled: true
+    }).eq('id', currentUser.id);
+    if (error) return status.textContent = error.message || 'Could not save the location';
+    const geo = document.getElementById('remote-geofence-enabled');
+    if (geo) geo.checked = true;
+    status.textContent = 'Location set';
   } catch (err) {
     status.textContent = 'Could not look up address';
   }
@@ -4153,6 +4322,8 @@ async function openEmployeeProfile(staffId) {
   const { data: staff } = await db.from('staff').select('*').eq('id', staffId).single();
   const { data: docs } = await db.from('documents').select('*').eq('staff_id', staffId).order('uploaded_at', { ascending: false });
   const portal = await loadPortalStatuses();
+  const remoteBiz = await db.from('profiles').select('remote_clock_enabled').eq('id', currentUser.id).maybeSingle();
+  const remoteBusinessOn = !remoteBiz.error && !!(remoteBiz.data && remoteBiz.data.remote_clock_enabled);
   const [first = '', ...rest] = (staff.name || '').split(' ');
   const last = rest.join(' ');
   const tab = document.getElementById('staff-tab');
@@ -4168,6 +4339,10 @@ async function openEmployeeProfile(staffId) {
     <label style="display:block; margin:0.75rem 0;">Worker type
       <select id="worker-type-${staffId}" style="margin-left:0.5rem;" onchange="saveWorkerType('${staffId}')"></select>
     </label>
+    ${remoteBusinessOn ? `<label style="display:flex; align-items:center; gap:0.5rem; margin:0.75rem 0;">
+      <input type="checkbox" id="remote-clock-allowed" ${staff.remote_clock_allowed ? 'checked' : ''}>
+      Can clock in remotely from their phone
+    </label>` : ''}
     ${staff.starter_form_completed ? `<button onclick="resetStarterForm('${staffId}')" style="margin-bottom:1rem;">Send another form</button>` : ''}
     <form id="edit-profile" style="text-align:left; display:flex; flex-direction:column; gap:0.75rem; max-width:480px;">
       <label>First Name<br><input type="text" id="edit-first" value="${first}" style="width:100%;"></label>
@@ -4228,6 +4403,14 @@ async function openEmployeeProfile(staffId) {
   `;
   document.getElementById('edit-profile').onsubmit = (e) => saveProfile(e, staffId);
   setWorkerTypeSelect(staffId, staff.worker_type);
+  const remoteAllowed = document.getElementById('remote-clock-allowed');
+  if (remoteAllowed) remoteAllowed.onchange = async () => {
+    const { error } = await db.from('staff').update({ remote_clock_allowed: remoteAllowed.checked }).eq('id', staffId).eq('owner_id', currentUser.id);
+    if (error) {
+      remoteAllowed.checked = !remoteAllowed.checked;
+      alert(error.message || 'Could not save');
+    }
+  };
   bindDocumentOpenButtons(tab);
   tab.querySelectorAll('[data-unshare-doc]').forEach((btn) => {
     btn.onclick = () => unshareStaffDocument(btn.getAttribute('data-unshare-doc'), staffId);
@@ -4746,12 +4929,20 @@ async function buildTimesheetModel() {
     const rateQuery = await db.from('pay_rates').select('staff_id, hourly_rate, effective_from').eq('owner_id', currentUser.id);
     history = rateQuery.error ? null : (rateQuery.data || []);
   } else {
-    const clockRes = await db.from('clocks')
-      .select('id, staff_id, type, timestamp')
+    let clockRes = await db.from('clocks')
+      .select('id, staff_id, type, timestamp, source')
       .eq('owner_id', businessId)
       .gte('timestamp', fetchStart.toISOString())
       .lte('timestamp', fetchEnd.toISOString())
       .order('timestamp');
+    if (clockRes.error && /source|schema cache|column/i.test(clockRes.error.message || '')) {
+      clockRes = await db.from('clocks')
+        .select('id, staff_id, type, timestamp')
+        .eq('owner_id', businessId)
+        .gte('timestamp', fetchStart.toISOString())
+        .lte('timestamp', fetchEnd.toISOString())
+        .order('timestamp');
+    }
     if (clockRes.error) {
       timesheetLoadError = clockRes.error.message || 'Could not load timesheets';
       return null;
@@ -4827,6 +5018,7 @@ async function buildTimesheetModel() {
     const days = {};
     dates.forEach(date => {
       const figures = dayFigures(s.clocks, date.key, now);
+      const phone = s.clocks.some((clock) => clock.source === 'remote' && toDateString(new Date(clock.timestamp)) === date.key);
       const shown = shownHours(figures.hours);
       const notOut = figures.notOut;
       const soFar = figures.running && date.key === today;
@@ -4855,7 +5047,7 @@ async function buildTimesheetModel() {
           else if (pay > 0) payLabel = '£' + formatPay(pay) + (soFar ? ' so far' : '');
         }
       }
-      days[date.key] = { notOut, soFar, open: figures.open, hoursLabel, payLabel };
+      days[date.key] = { notOut, soFar, open: figures.open, hoursLabel, payLabel, phone };
     });
     const totalPayLabel = !includePay
       ? ''
@@ -4956,12 +5148,13 @@ async function loadTimesheetSummary() {
       const cell = person.days[date.key];
       const colour = cell.notOut ? 'background:#fef2f2; color:#b91c1c; font-weight:650;' : (cell.soFar ? 'font-style:italic;' : '');
       const hours = cell.notOut ? 'Not out' : (cell.hoursLabel || '');
+      const phone = cell.phone ? '<div style="font-size:0.7rem; color:#64748b;">phone</div>' : '';
       const payLine = !hidePay && !cell.notOut && cell.payLabel ? `<div style="font-size:0.75rem; color:#64748b;">${esc(cell.payLabel)}</div>` : '';
       const title = locked
         ? 'You cannot change your own times'
         : (cell.notOut || cell.open ? 'Not clocked out. Click to add the missing time.' : 'Click to correct times');
       const pointer = locked ? 'cursor:default;' : 'cursor:pointer;';
-      html += `<td class="${locked ? '' : 'day-cell'}" data-staff="${person.id}" data-date="${date.key}" data-name="${esc(person.name)}" title="${title}" style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${pointer} ${colour}">${hours}${payLine}</td>`;
+      html += `<td class="${locked ? '' : 'day-cell'}" data-staff="${person.id}" data-date="${date.key}" data-name="${esc(person.name)}" title="${title}" style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; ${pointer} ${colour}">${hours}${phone}${payLine}</td>`;
     });
     const rowStyle = person.soFar ? 'font-style:italic;' : '';
     html += `<td style="border:1px solid #e2e8f0; padding:0.5rem; text-align:center; font-weight:600; ${rowStyle}">${esc(person.totalHours)}</td>`;
@@ -5433,6 +5626,7 @@ async function openDayEditor(staffId, date, name) {
       originalTimestamp: c.original_timestamp || c.timestamp,
       adjusted: !!c.adjusted,
       addedByAdmin: !!c.added_by_admin,
+      source: c.source || '',
       isNew: false,
       deleted: false
     }))
@@ -5476,9 +5670,11 @@ function renderDayEditor() {
     if (row.deleted) return;
     const line = document.createElement('div');
     line.style.cssText = 'display:grid; grid-template-columns:150px 110px 1fr auto; gap:0.5rem; align-items:center; padding:0.55rem 0; border-top:1px solid #e2e8f0;';
-    const note = row.isNew || row.addedByAdmin
-      ? 'Added by admin'
-      : (row.adjusted && row.originalTimestamp ? `Adjusted · was ${clockTimeValue(row.originalTimestamp)}` : '');
+    const note = row.source === 'remote'
+      ? 'Phone'
+      : (row.isNew || row.addedByAdmin
+        ? 'Added by admin'
+        : (row.adjusted && row.originalTimestamp ? `Adjusted · was ${clockTimeValue(row.originalTimestamp)}` : ''));
     line.innerHTML = `
       <select data-field="type" style="padding:0.45rem;">${options}</select>
       <input data-field="time" type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" value="${esc(row.time)}" style="padding:0.45rem; width:100%; font-variant-numeric:tabular-nums;">
@@ -5519,6 +5715,7 @@ async function writeClock(op, payload, id) {
     delete slim.adjusted;
     delete slim.original_timestamp;
     delete slim.added_by_admin;
+    delete slim.source;
     res = await run(slim);
   }
   return res;
@@ -5555,7 +5752,8 @@ async function saveDayEditor() {
         staff_id: dayEdit.staffId,
         type: row.type,
         timestamp: clockStamp(dayEdit.date, row.time),
-        added_by_admin: true
+        added_by_admin: true,
+        source: 'admin'
       });
       if (res.error) return alert(res.error.message);
       continue;
